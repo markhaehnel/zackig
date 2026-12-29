@@ -1,6 +1,11 @@
-use redb::{Database, ReadOnlyDatabase, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{
+    Database, ReadableDatabase, ReadableTable, StorageBackend, TableDefinition,
+    backends::InMemoryBackend,
+};
 use std::{
     fs,
+    io::Read,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
     sync::{Arc, Mutex, mpsc},
     thread,
@@ -20,7 +25,41 @@ fn unavailable<T>(_: T) -> StoreError {
     StoreError
 }
 
-fn read(db: &impl ReadableDatabase) -> Result<Learning> {
+// redb can trust clean allocator metadata while individual data pages are
+// damaged. Its integrity check can repair a file, so only run it on a copy.
+// Complete both checksum and semantic validation before opening a writer.
+fn validate(path: &Path) -> Result<()> {
+    let mut source = fs::File::open(path).map_err(unavailable)?;
+    source.try_lock_shared().map_err(unavailable)?;
+    // redb 3.1.3's Windows file backend may loop on a short read at EOF.
+    // Its memory backend rejects out-of-range reads, even when truncation
+    // left the 4 KiB header page intact. Bound scratch memory at startup.
+    let len = source.metadata().map_err(unavailable)?.len();
+    if !(4096..=128 * 1024 * 1024).contains(&len) || !len.is_multiple_of(4096) {
+        return Err(StoreError);
+    }
+    let copy = InMemoryBackend::new();
+    copy.set_len(len).map_err(unavailable)?;
+    let mut buffer = vec![0; 65536];
+    let mut offset = 0;
+    while offset < len {
+        let n = (len - offset).min(buffer.len() as u64) as usize;
+        source.read_exact(&mut buffer[..n]).map_err(unavailable)?;
+        copy.write(offset, &buffer[..n]).map_err(unavailable)?;
+        offset += n as u64;
+    }
+    let mut scratch = Database::builder()
+        .set_repair_callback(|session| session.abort())
+        .create_with_backend(copy)
+        .map_err(unavailable)?;
+    if !scratch.check_integrity().map_err(unavailable)? {
+        return Err(StoreError);
+    }
+    read(&scratch)?;
+    Ok(())
+}
+
+fn read(db: &Database) -> Result<Learning> {
     let tx = db.begin_read().map_err(unavailable)?;
     let mut usage = Vec::new();
     for row in tx
@@ -104,12 +143,16 @@ impl Store {
         fs::create_dir_all(root).map_err(unavailable)?;
         let path = root.join("learning.redb");
         let db = if path.try_exists().map_err(unavailable)? {
-            // Validate both tables without permitting recovery writes to damaged data.
-            read(&ReadOnlyDatabase::open(&path).map_err(unavailable)?)?;
-            Database::builder()
-                .set_repair_callback(|session| session.abort())
-                .open(path)
-                .map_err(unavailable)?
+            // Malformed redb values can panic during decoding. Treat these
+            // exactly like an I/O failure and keep the launcher available.
+            catch_unwind(|| {
+                validate(&path)?;
+                Database::builder()
+                    .set_repair_callback(|session| session.abort())
+                    .open(path)
+                    .map_err(unavailable)
+            })
+            .map_err(unavailable)??
         } else {
             let file = fs::File::options()
                 .create_new(true)
@@ -156,7 +199,7 @@ impl Store {
 
     pub fn load(&self) -> Result<Learning> {
         self.flush()?;
-        read(self.db.as_ref())
+        catch_unwind(AssertUnwindSafe(|| read(&self.db))).map_err(unavailable)?
     }
 
     pub fn queue(&self, snapshot: Arc<Learning>) {

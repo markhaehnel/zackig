@@ -105,16 +105,18 @@ fn private_restart() {
     let damaged = profile.path().join("damaged");
     fs::create_dir(&damaged).unwrap();
     let copy = damaged.join("learning.redb");
-    fs::copy(path, &copy).unwrap();
-    fs::OpenOptions::new()
-        .write(true)
-        .open(&copy)
-        .unwrap()
-        .set_len(64)
-        .unwrap();
-    let bytes = fs::read(&copy).unwrap();
-    assert!(Store::open(&damaged).is_err());
-    assert_eq!(fs::read(copy).unwrap(), bytes);
+    for len in [64, 4096] {
+        fs::copy(&path, &copy).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&copy)
+            .unwrap()
+            .set_len(len)
+            .unwrap();
+        let bytes = fs::read(&copy).unwrap();
+        assert!(Store::open(&damaged).is_err());
+        assert_eq!(fs::read(&copy).unwrap(), bytes);
+    }
 }
 
 #[test]
@@ -197,4 +199,62 @@ fn disposable_profile() {
     assert!(index.search.learning().favorite("vs").is_none());
     assert_eq!(index.search.rank("vs", 1)[0], code);
     assert_eq!(fs::read(data.join("learning.redb")).unwrap(), b"damaged");
+}
+
+fn damaged_app_id(replacement: u8) {
+    use zackig_core::{AppRequest, Learning};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("learning.redb");
+    let id = AppId("unique-id-visual-studio".into());
+    let receipt = Receipt {
+        id: id.clone(),
+        action: AppAction::Open,
+    };
+    {
+        let store = Store::open(dir.path()).unwrap();
+        let mut learned = Learning::default();
+        learned.record("vs", &receipt, 1);
+        store.queue(std::sync::Arc::new(learned));
+        store.flush().unwrap();
+    }
+    let mut damaged = fs::read(&path).unwrap();
+    let offsets: Vec<_> = damaged
+        .windows(id.0.len())
+        .enumerate()
+        .filter_map(|(i, bytes)| (bytes == id.0.as_bytes()).then_some(i))
+        .collect();
+    // Change all copies consistently so the IDs still match across both tables.
+    assert!(offsets.len() >= 2);
+    for offset in offsets {
+        assert!(offset > 4096);
+        damaged[offset] = replacement;
+    }
+    fs::write(&path, &damaged).unwrap();
+    assert!(Store::open(dir.path()).is_err());
+    let mut index = zackig::Index::open(dir.path());
+    index.publish(
+        1,
+        Catalog::new([AppEntry {
+            id: id.clone(),
+            name: "Visual Studio".into(),
+            can_reveal: true,
+        }]),
+    );
+    assert_eq!(index.search.rank("vs", 2), [id.clone()]);
+    let request = AppRequest::new(&index.search, &id, AppAction::Open).unwrap();
+    let result = request.dispatch(|_, _| Ok(receipt));
+    index.record("vs", result, 2).unwrap();
+    assert!(index.search.learning().favorite("vs").is_none());
+    index.shutdown();
+    assert_eq!(fs::read(path).unwrap(), damaged);
+}
+
+#[test]
+fn damaged_app_id_invalid_utf8() {
+    damaged_app_id(0xff);
+}
+
+#[test]
+fn damaged_app_id_valid_utf8() {
+    damaged_app_id(b'u' ^ 1);
 }

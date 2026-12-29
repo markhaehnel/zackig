@@ -17,6 +17,12 @@ fn main() {
         #[cfg(windows)]
         let root = exe.parent().unwrap();
         witness(root.to_path_buf());
+    } else if std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == "--cold-restart")
+    {
+        let root = PathBuf::from(std::env::var_os("ZACKIG_WITNESS_ROOT").unwrap());
+        cold_restart(root);
     } else if std::env::args().any(|a| a == "--ignored") {
         exercise(exe);
     }
@@ -218,9 +224,24 @@ fn check(root: &Path, target: &Path) {
     assert!(wait(|| count() == 0));
     std::thread::sleep(Duration::from_millis(500));
     fs::remove_dir_all(cache_dir).unwrap();
-    let mut restarted = zackig::Index::open(&data);
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--cold-restart")
+        .current_dir(profile.path())
+        .env("ZACKIG_WITNESS_ROOT", root)
+        .status()
+        .unwrap();
+    assert!(child.success());
+    assert!(cache.preview(&roots).is_some());
+    println!("Native action witness passed including separate-process cold restart and exclusion");
+}
+
+fn cold_restart(root: PathBuf) {
+    let roots = [root];
+    let cache = zackig::AppCache::new(PathBuf::from("cache"));
+    let mut restarted = zackig::Index::open(Path::new("data"));
     assert!(cache.preview(&roots).is_none());
     let scanned = Discovery::default().scan_roots(&roots).unwrap();
+    let id = scanned.entries().next().unwrap().id.clone();
     cache.save(&roots, &scanned);
     restarted.publish(1, scanned);
     assert_eq!(restarted.search.learning().favorite("zack"), Some(&id));
@@ -231,7 +252,6 @@ fn check(root: &Path, target: &Path) {
     assert!(restarted.search.rank("zack", 3).is_empty());
     assert!(cache.preview(&roots).is_some());
     restarted.shutdown();
-    println!("Native action witness passed including cold restart and exclusion");
 }
 
 #[cfg(windows)]
