@@ -16,9 +16,9 @@ use windows::{
 };
 use winreg::{RegKey, enums::*};
 
-struct Apartment(bool);
+pub(super) struct Apartment(bool);
 impl Apartment {
-    fn enter() -> Result<Self, ScanError> {
+    pub(super) fn enter() -> Result<Self, ScanError> {
         // SAFETY: thread-local initialization, balanced only on success.
         let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         if hr.is_err() && hr != RPC_E_CHANGED_MODE {
@@ -137,7 +137,7 @@ fn directory(apps: &mut Registrations, root: &Path) -> Result<(), ScanError> {
     })
 }
 
-fn executable(path: &Path) -> Option<PathBuf> {
+pub(super) fn executable(path: &Path) -> Option<PathBuf> {
     if !path.extension()?.eq_ignore_ascii_case("exe") || !local(path) {
         return None;
     }
@@ -216,7 +216,7 @@ fn app_paths(apps: &mut Registrations) {
     }
 }
 
-fn packages(apps: &mut Registrations) -> windows::core::Result<()> {
+pub(super) fn packages(apps: &mut Registrations) -> windows::core::Result<()> {
     // SAFETY: shell objects stay in the current apartment. Request only
     // display names and use a sizing call to check for installed packages.
     unsafe {

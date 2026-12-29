@@ -9,14 +9,17 @@ use zackig_core::{Activation, Display, Failure, TargetId, WorkArea};
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-use macos::{catalog, window};
+use macos::{catalog, launch, window};
 #[cfg(windows)]
 mod windows;
 pub use window::NativeDesktop;
 #[cfg(windows)]
-use windows::{catalog, window};
+use windows::{catalog, launch, window};
 
 pub trait Desktop {
+    fn dispatch(&self, id: &AppId, action: AppAction) -> Result<Receipt, ActionError> {
+        self.discovery().dispatch(id, action, false, || true)
+    }
     fn discovery(&self) -> &Discovery;
     fn scan(&self, paths: &[PathBuf]) -> Result<Catalog, ScanError> {
         self.discovery().scan(paths)
@@ -130,7 +133,7 @@ use std::{
     path::{Path, PathBuf},
     sync::RwLock,
 };
-use zackig_core::{AppEntry, AppId, Catalog};
+use zackig_core::{ActionError, AppAction, AppEntry, AppId, Catalog, Receipt};
 
 #[derive(Debug)]
 pub struct ScanError;
@@ -237,6 +240,23 @@ impl Registrations {
 pub struct Discovery(RwLock<BTreeMap<AppId, Target>>);
 
 impl Discovery {
+    /// Worker entry point. Check cancellation after native validation, immediately
+    /// before asking the OS to act on this snapshot.
+    pub fn dispatch(
+        &self,
+        id: &AppId,
+        action: AppAction,
+        precise: bool,
+        current: impl Fn() -> bool,
+    ) -> Result<Receipt, ActionError> {
+        let target = self.target(id).ok_or(ActionError::Unavailable)?;
+        launch::dispatch(id, target, action, precise, current)?;
+        Ok(Receipt {
+            id: id.clone(),
+            action,
+        })
+    }
+
     pub fn scan(&self, paths: &[PathBuf]) -> Result<Catalog, ScanError> {
         self.collect(paths, true)
     }

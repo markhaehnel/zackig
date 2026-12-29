@@ -25,6 +25,7 @@ pub enum Event {
     TargetGone(TargetId),
     Failed(Failure),
     Completed { restore: bool },
+    Launched(Activation),
     Expire(Activation),
     Quit,
 }
@@ -123,6 +124,16 @@ impl Session {
                 }
             }
             Event::Quit => *self = Self::default(),
+            // The destination may take focus before the worker gets its
+            // launch receipt. Complete that draft without hiding twice.
+            Event::Launched(id) if self.active == Some(id) => {
+                return self.apply(Event::Completed { restore: false }, now);
+            }
+            Event::Launched(id) if self.expiry.is_some_and(|(owner, _)| id == owner) => {
+                self.expiry = None;
+                self.history.record(std::mem::take(&mut self.query));
+                return vec![Effect::SyncQuery];
+            }
             Event::Completed { restore } if self.active.is_some() => {
                 self.history.record(std::mem::take(&mut self.query));
                 let mut effects = vec![Effect::SyncQuery];

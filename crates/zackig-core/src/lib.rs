@@ -11,3 +11,6 @@ mod catalog;
 pub use catalog::*;
 mod search;
 pub use search::*;
+
+mod action;
+pub use action::*;

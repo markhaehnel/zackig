@@ -197,6 +197,13 @@ fn inspect(apps: &mut Registrations, path: &Path, volumes: &Volumes) -> bool {
     true
 }
 
+pub(super) fn matches(path: &Path, id: &zackig_core::AppId) -> bool {
+    let mut apps = Registrations::default();
+    Volumes::snapshot().is_ok_and(|volumes| {
+        register(&mut apps, path, &volumes).is_some() && apps.entries.contains_key(id)
+    })
+}
+
 fn register(apps: &mut Registrations, path: &Path, volumes: &Volumes) -> Option<()> {
     if !volumes.local(path) {
         return None;

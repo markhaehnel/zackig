@@ -142,7 +142,7 @@ impl Panel {
         let Some(life) = &self.lifecycle else { return };
         let generation = self.index.generation;
         for row in self.rows.iter().skip(first).take(9) {
-            let id = row.0.id.clone();
+            let id = row.app().id.clone();
             if self.index.icons.contains_key(&id) {
                 continue;
             }

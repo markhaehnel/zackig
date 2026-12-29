@@ -34,3 +34,7 @@ windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "W
 [[test]]
 name = "focus"
 harness = false
+
+[[test]]
+name = "action_witness"
+harness = false

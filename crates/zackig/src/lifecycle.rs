@@ -441,6 +441,12 @@ impl Panel {
             _ => None,
         };
         let effects = self.session.apply(event, life.start.elapsed());
+        if effects
+            .iter()
+            .any(|e| matches!(e, Effect::Show(_) | Effect::Hide))
+        {
+            self.cancel_action(matches!(event, Event::Blur(_)));
+        }
         for effect in effects {
             let Some(life) = &mut self.lifecycle else {
                 break;
