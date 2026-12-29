@@ -1,0 +1,11 @@
+[package]
+name = "zackig-calc"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+dashu-base = "0.6"
+dashu-float = "0.6"
+dashu-int = "0.6"
+dashu-ratio = "0.6"

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/zackig", "crates/zackig-core", "crates/zackig-platform"]
+members = ["crates/zackig-calc", "crates/zackig", "crates/zackig-core", "crates/zackig-platform"]
 resolver = "3"
 
 [profile.release]
