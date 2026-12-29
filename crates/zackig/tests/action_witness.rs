@@ -180,9 +180,19 @@ fn check(root: &Path, target: &Path) {
             .filter(|e| e.file_name().to_string_lossy().starts_with("ready-"))
             .count()
     };
-    assert_eq!(dispatch(AppAction::Open).unwrap().id, id);
+    let profile = tempfile::tempdir().unwrap();
+    let data = profile.path().join("data");
+    let cache_dir = profile.path().join("cache");
+    let cache = zackig::AppCache::new(cache_dir.clone());
+    let roots = [root.to_owned()];
+    let mut index = zackig::Index::open(&data);
+    cache.save(&roots, &catalog);
+    index.publish(1, catalog);
+    index.record("zack", dispatch(AppAction::Open), 1).unwrap();
     assert!(wait(|| count() == 1), "witness did not take focus");
-    assert_eq!(dispatch(AppAction::Open).unwrap().id, id);
+    index.record("zack", dispatch(AppAction::Open), 2).unwrap();
+    assert_eq!(index.search.learning().favorite("zack"), Some(&id));
+    index.shutdown();
     #[cfg(windows)]
     let _driver = {
         fs::write(root.join("record"), "").unwrap();
@@ -207,7 +217,21 @@ fn check(root: &Path, target: &Path) {
     fs::write(root.join("quit"), "").unwrap();
     assert!(wait(|| count() == 0));
     std::thread::sleep(Duration::from_millis(500));
-    println!("Native action witness passed");
+    fs::remove_dir_all(cache_dir).unwrap();
+    let mut restarted = zackig::Index::open(&data);
+    assert!(cache.preview(&roots).is_none());
+    let scanned = Discovery::default().scan_roots(&roots).unwrap();
+    cache.save(&roots, &scanned);
+    restarted.publish(1, scanned);
+    assert_eq!(restarted.search.learning().favorite("zack"), Some(&id));
+    assert_eq!(restarted.search.rank("zack", 3), [id.clone()]);
+    let mut excluded = zackig_core::Config::default();
+    excluded.exclude.push(id.0);
+    restarted.search.configure(&excluded);
+    assert!(restarted.search.rank("zack", 3).is_empty());
+    assert!(cache.preview(&roots).is_some());
+    restarted.shutdown();
+    println!("Native action witness passed including cold restart and exclusion");
 }
 
 #[cfg(windows)]

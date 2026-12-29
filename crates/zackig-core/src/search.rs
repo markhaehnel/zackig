@@ -3,11 +3,13 @@ use crate::{
     normalize_key,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 #[derive(Default)]
 pub struct Search {
     catalog: Catalog,
-    learning: Learning,
+    learning: Arc<Learning>,
+    learning_disabled: bool,
     aliases: BTreeMap<String, String>,
     excluded: BTreeSet<String>,
 }
@@ -29,6 +31,16 @@ impl Search {
             .map(|(key, target)| (normalize_key(key), normalize_key(target)))
             .collect();
         self.excluded = config.exclude.iter().map(|s| normalize_key(s)).collect();
+    }
+
+    pub fn learning(&self) -> Arc<Learning> {
+        self.learning.clone()
+    }
+
+    /// Keep launching even when durable storage is unavailable.
+    pub fn restore_learning(&mut self, snapshot: Option<Learning>) {
+        self.learning_disabled = snapshot.is_none();
+        self.learning = Arc::new(snapshot.unwrap_or_default());
     }
 
     pub fn replace_catalog(&mut self, catalog: Catalog) {
@@ -61,7 +73,7 @@ impl Search {
             .get(&receipt.id)
             .filter(|app| self.eligible(app))
             .ok_or(ActionError::Unavailable)?;
-        if query.len() <= 4096 {
+        if !self.learning_disabled && query.len() <= 4096 {
             let key = normalize_key(query);
             let matched = ordinary(app, &key).is_some()
                 || self
@@ -72,7 +84,7 @@ impl Search {
                 || (key.chars().count() >= 4
                     && one_edit(&key.chars().collect::<Vec<_>>(), &app.chars))
             {
-                self.learning.record(query, &receipt, now);
+                Arc::make_mut(&mut self.learning).record(query, &receipt, now);
             }
         }
         Ok(())

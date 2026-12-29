@@ -22,22 +22,31 @@ pub fn start(
     instance: Instance,
     file: ConfigFile,
 ) -> Task<gpui_kit::Result<(AnyWindowHandle, Entity<Panel>)>> {
-    open(cx, instance, file, false)
+    open(cx, instance, file, None)
 }
 
 pub fn start_resident(
     cx: &mut App,
     instance: Instance,
     file: ConfigFile,
+    data: std::path::PathBuf,
+    cache: Option<crate::AppCache>,
 ) -> Task<gpui_kit::Result<(AnyWindowHandle, Entity<Panel>)>> {
-    open(cx, instance, file, true)
+    cx.spawn(async move |cx| {
+        let mut index = cx
+            .background_executor()
+            .spawn(async move { crate::Index::open(&data) })
+            .await;
+        index.cache = cache;
+        cx.update(|cx| open(cx, instance, file, Some(index))).await
+    })
 }
 
 fn open(
     cx: &mut App,
     instance: Instance,
     file: ConfigFile,
-    discover: bool,
+    index: Option<crate::Index>,
 ) -> Task<gpui_kit::Result<(AnyWindowHandle, Entity<Panel>)>> {
     #[cfg(target_os = "macos")]
     cx.set_activation_policy(gpui_kit::ActivationPolicy::Accessory);
@@ -59,7 +68,10 @@ fn open(
         cx.new(|cx| {
             let mut panel = Panel::new(window, cx);
             panel.install(instance, file, ready, window, cx);
-            panel.discover = discover;
+            if let Some(index) = index {
+                panel.index = index;
+                panel.discover = true;
+            }
             panel
         })
     });
@@ -297,6 +309,7 @@ impl Panel {
             activation: None,
         });
         cx.on_app_quit(|panel, _| {
+            panel.index.shutdown();
             if let Some(life) = panel.lifecycle.take() {
                 drop(life._watch);
                 drop(life.watch_task);

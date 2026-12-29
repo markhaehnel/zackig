@@ -144,6 +144,61 @@ fn app_key(key: &str) -> bool {
 }
 
 impl Learning {
+    pub fn associations(&self) -> impl Iterator<Item = (&str, &AppId, u8, Option<&AppId>, u8)> {
+        self.latches.iter().map(|(key, latch)| {
+            (
+                key.as_str(),
+                &latch.incumbent,
+                latch.confidence,
+                latch.challenger.as_ref(),
+                latch.streak,
+            )
+        })
+    }
+
+    pub fn statistics(&self) -> impl Iterator<Item = (&AppId, u64, i64)> {
+        self.usage
+            .iter()
+            .map(|(id, usage)| (id, usage.count, usage.last_used))
+    }
+
+    pub fn restore(
+        statistics: impl IntoIterator<Item = (AppId, u64, i64)>,
+        associations: impl IntoIterator<Item = (String, AppId, u8, Option<AppId>, u8)>,
+    ) -> Option<Self> {
+        let mut learning = Self::default();
+        for (id, count, last_used) in statistics {
+            if id.0.is_empty() || count == 0 {
+                return None;
+            }
+            learning.usage.insert(id, Usage { count, last_used });
+        }
+        for (key, incumbent, confidence, challenger, streak) in associations {
+            if normalize_key(&key) != key
+                || !app_key(&key)
+                || !learning.usage.contains_key(&incumbent)
+                || !(1..=3).contains(&confidence)
+                || challenger.is_some() != (streak > 0)
+                || streak >= confidence.max(2)
+                || challenger
+                    .as_ref()
+                    .is_some_and(|id| id == &incumbent || !learning.usage.contains_key(id))
+            {
+                return None;
+            }
+            learning.latches.insert(
+                key,
+                Latch {
+                    incumbent,
+                    confidence,
+                    challenger,
+                    streak,
+                },
+            );
+        }
+        Some(learning)
+    }
+
     /// Record a confirmed selection from the matching application rows.
     pub fn record(&mut self, query: &str, receipt: &Receipt, now: i64) {
         if receipt.action == AppAction::Reveal || query.len() > 4096 {

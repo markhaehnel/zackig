@@ -3,7 +3,8 @@ use gpui_kit::{Context, RenderImage, Task};
 use notify::{RecursiveMode, Watcher};
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    fs,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -11,17 +12,148 @@ use std::{
     },
     time::Duration,
 };
-use zackig_core::{AppId, Catalog, Search};
-use zackig_platform::Discovery;
+use zackig_core::{ActionError, AppEntry, AppId, Catalog, Receipt, Search};
+use zackig_platform::{Discovery, IconBytes};
+
+/// Only display metadata is cached. A preview has an empty native registry.
+#[derive(Clone)]
+pub struct AppCache(PathBuf);
+
+impl AppCache {
+    pub fn new(path: PathBuf) -> Self {
+        Self(path)
+    }
+
+    // An additional discovery root may contain the cache directory.
+    // Avoid a watcher loop and unnecessary writes on periodic rescans.
+    fn save_changed(path: PathBuf, bytes: Vec<u8>) {
+        if path.metadata().is_ok_and(|m| m.len() == bytes.len() as u64)
+            && fs::read(&path).is_ok_and(|current| current == bytes)
+        {
+            return;
+        }
+        let _ = fs::write(path, bytes);
+    }
+
+    pub fn preview(&self, roots: &[PathBuf]) -> Option<(Arc<Discovery>, Catalog)> {
+        let path = self.0.join("apps-v1.json");
+        if path.metadata().ok()?.len() > 16 * 1024 * 1024 {
+            return None;
+        }
+        type Saved = (Vec<PathBuf>, Vec<(String, String, bool)>);
+        let (paths, entries): Saved = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+        if paths != roots {
+            return None;
+        }
+        let catalog = Catalog::new(entries.into_iter().map(|(id, name, can_reveal)| AppEntry {
+            id: AppId(id),
+            name,
+            can_reveal,
+        }));
+        Some((Arc::new(Discovery::default()), catalog))
+    }
+
+    pub fn save(&self, roots: &[PathBuf], catalog: &Catalog) {
+        let entries: Vec<_> = catalog
+            .entries()
+            .map(|e| (&e.id.0, &e.name, e.can_reveal))
+            .collect();
+        if let Ok(bytes) = serde_json::to_vec(&(roots, entries)) {
+            let _ = fs::create_dir_all(&self.0);
+            Self::save_changed(self.0.join("apps-v1.json"), bytes);
+        }
+    }
+
+    fn icon_path(&self, id: &AppId) -> PathBuf {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        id.hash(&mut hash);
+        self.0.join(format!("icon-v1-{:016x}.json", hash.finish()))
+    }
+
+    fn icon(&self, id: &AppId) -> Option<IconBytes> {
+        let path = self.icon_path(id);
+        if path.metadata().ok()?.len() > 2 * 1024 * 1024 {
+            return None;
+        }
+        let (saved, width, height, pixels): (String, u32, u32, Vec<u8>) =
+            serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+        (saved == id.0
+            && (1..=256).contains(&width)
+            && (1..=256).contains(&height)
+            && pixels.len() == (4 * width * height) as usize)
+            .then_some(IconBytes {
+                width,
+                height,
+                pixels,
+            })
+    }
+
+    fn save_icon(&self, id: &AppId, icon: &IconBytes) {
+        if let Ok(bytes) = serde_json::to_vec(&(&id.0, icon.width, icon.height, &icon.pixels)) {
+            Self::save_changed(self.icon_path(id), bytes);
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct Index {
     pub search: Search,
+    store: Option<crate::Store>,
+    pub(crate) cache: Option<AppCache>,
+    preview: bool,
     generation: u64,
     icons: HashMap<AppId, Option<Arc<RenderImage>>>,
 }
 
 impl Index {
+    /// Called on a background worker before the first catalog is published.
+    pub fn open(root: &Path) -> Self {
+        let mut index = Self::default();
+        match crate::Store::open(root).and_then(|store| Ok((store.load()?, store))) {
+            Ok((learning, store)) => {
+                index.search.restore_learning(Some(learning));
+                index.store = Some(store);
+            }
+            Err(_) => {
+                eprintln!("Cannot load app preferences. Learning disabled.");
+                index.search.restore_learning(None);
+            }
+        }
+        index
+    }
+
+    pub fn record(
+        &mut self,
+        query: &str,
+        result: Result<Receipt, ActionError>,
+        now: i64,
+    ) -> Result<(), ActionError> {
+        if self.store.as_ref().is_some_and(crate::Store::failed) {
+            self.search.restore_learning(None);
+        }
+        self.search.record(query, result, now)?;
+        if let Some(store) = &self.store
+            && !store.failed()
+        {
+            store.queue(self.search.learning());
+        }
+        Ok(())
+    }
+
+    pub fn shutdown(&mut self) {
+        if let Some(store) = self.store.take() {
+            // GPUI only allows 200 ms for quit futures. Wait for the worker
+            // during teardown, keeping flush and database close off the UI.
+            let _ = std::thread::spawn(move || {
+                if store.flush().is_err() {
+                    eprintln!("Unable to flush app preferences.");
+                }
+            })
+            .join();
+        }
+    }
+
     pub fn publish(&mut self, generation: u64, catalog: Catalog) -> bool {
         if generation <= self.generation {
             return false;
@@ -73,11 +205,29 @@ impl Panel {
         let (tx, rx) = async_channel::bounded(1);
         let mut generation = self.index.generation;
         let roots = paths.clone();
+        let cache = self.index.cache.clone();
+        // Revoke the old root set before scheduling its replacement.
+        if self.monitor.is_some() {
+            self.cancel_action(false);
+            self.index.search.replace_catalog(Catalog::default());
+            self.refresh_catalog();
+        }
         let wake = stop.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
         let done = cancelled.clone();
         let retired = cancelled.clone();
         std::thread::spawn(move || {
+            if generation == 0
+                && let Some((desktop, catalog)) = cache.as_ref().and_then(|c| c.preview(&roots))
+            {
+                generation += 1;
+                if tx
+                    .send_blocking((generation, desktop, catalog, true))
+                    .is_err()
+                {
+                    return;
+                }
+            }
             let mut watcher = notify::RecommendedWatcher::new(
                 move |event: notify::Result<notify::Event>| {
                     if event.is_ok_and(|e| !e.kind.is_access()) {
@@ -101,9 +251,17 @@ impl Panel {
                 generation += 1;
                 let desktop = Arc::new(Discovery::default());
                 if let Ok(catalog) = desktop.scan(&roots)
-                    && tx.send_blocking((generation, desktop, catalog)).is_err()
+                    && !done.load(Ordering::Acquire)
                 {
-                    break;
+                    if let Some(cache) = &cache {
+                        cache.save(&roots, &catalog);
+                    }
+                    if tx
+                        .send_blocking((generation, desktop, catalog, false))
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
                 // Filesystem events cover installed/portable roots. Periodically
                 // reconcile registry-only changes and unavailable watchers.
@@ -113,10 +271,11 @@ impl Panel {
             }
         });
         let worker = cx.spawn(async move |panel, cx| {
-            while let Ok((generation, desktop, catalog)) = rx.recv().await {
+            while let Ok((generation, desktop, catalog, preview)) = rx.recv().await {
                 if panel
                     .update(cx, |panel, cx| {
                         if panel.index.publish_active(&retired, generation, catalog) {
+                            panel.index.preview = preview;
                             if let Some(life) = &mut panel.lifecycle {
                                 life.desktop.discovery = desktop;
                             }
@@ -148,11 +307,22 @@ impl Panel {
             }
             self.index.icons.insert(id.clone(), None);
             let desktop = life.desktop.discovery.clone();
+            let preview = self.index.preview;
+            let cache = self.index.cache.clone();
             cx.spawn(async move |panel, cx| {
                 let key = id.clone();
                 let Some(bytes) = cx
                     .background_executor()
-                    .spawn(async move { desktop.icon(&key) })
+                    .spawn(async move {
+                        if preview {
+                            return cache?.icon(&key);
+                        }
+                        let bytes = desktop.icon(&key)?;
+                        if let Some(cache) = cache {
+                            cache.save_icon(&key, &bytes);
+                        }
+                        Some(bytes)
+                    })
                     .await
                 else {
                     return;
@@ -185,6 +355,24 @@ impl Drop for Monitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn damaged_icon_is_a_cache_miss() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = AppCache::new(temp.path().to_owned());
+        let id = AppId("test".into());
+        let icon = IconBytes {
+            width: 1,
+            height: 1,
+            pixels: vec![0, 0, 0, 255],
+        };
+        cache.save_icon(&id, &icon);
+        assert_eq!(cache.icon(&id).unwrap().pixels, icon.pixels);
+        fs::write(cache.icon_path(&id), br#"["test",256,256,[]]"#).unwrap();
+        assert!(cache.icon(&id).is_none());
+        cache.save_icon(&id, &icon);
+        assert_eq!(cache.icon(&id).unwrap().pixels, icon.pixels);
+    }
 
     #[test]
     fn sustained_changes_allow_progress() {

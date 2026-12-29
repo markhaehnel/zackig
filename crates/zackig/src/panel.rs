@@ -244,7 +244,6 @@ impl Panel {
                 panel.pending = None;
                 match panel
                     .index
-                    .search
                     .record(panel.session.query(), result, unix_seconds())
                 {
                     Ok(()) => {
