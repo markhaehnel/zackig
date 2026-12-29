@@ -1,0 +1,7 @@
+/target/
+/spike/
+/.superpowers/
+/.worktrees/
+/.local/
+/captures/
+.DS_Store
