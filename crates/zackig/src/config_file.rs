@@ -143,6 +143,56 @@ impl<B: SettingsBackend> Runtime<B> {
     }
 }
 
+type Outcome<B> = (Runtime<B>, Result<(), Diagnostic>);
+type Transaction<B> = std::pin::Pin<Box<dyn Future<Output = Outcome<B>>>>;
+
+enum ReloadState<B: SettingsBackend> {
+    Idle,
+    Applying(Transaction<B>),
+    Stopped,
+}
+
+/// The foreground watcher normally drives the transaction. Shutdown can
+/// take over the same future, even after the watch task has been cancelled.
+pub struct Reloads<B: SettingsBackend>(std::cell::RefCell<ReloadState<B>>);
+
+impl<B: SettingsBackend> Default for Reloads<B> {
+    fn default() -> Self {
+        Self(std::cell::RefCell::new(ReloadState::Idle))
+    }
+}
+
+impl<B: SettingsBackend + 'static> Reloads<B> {
+    pub async fn apply(&self, mut runtime: Runtime<B>, next: Config) -> Option<Outcome<B>> {
+        if !matches!(*self.0.borrow(), ReloadState::Idle) {
+            return None;
+        }
+        self.0.replace(ReloadState::Applying(Box::pin(async move {
+            let result = runtime.reload_async(next).await;
+            (runtime, result)
+        })));
+        std::future::poll_fn(|cx| {
+            let mut state = self.0.borrow_mut();
+            let ReloadState::Applying(work) = &mut *state else {
+                return std::task::Poll::Ready(None);
+            };
+            let outcome = std::task::ready!(work.as_mut().poll(cx));
+            *state = ReloadState::Idle;
+            std::task::Poll::Ready(Some(outcome))
+        })
+        .await
+    }
+
+    pub async fn shutdown(&self) {
+        if let ReloadState::Applying(work) = self.0.replace(ReloadState::Stopped) {
+            let (_runtime, result) = work.await;
+            if let Err(error) = result {
+                eprintln!("Configuration rejected at shutdown: {}", error.message);
+            }
+        }
+    }
+}
+
 impl<B: SettingsBackend> Drop for Runtime<B> {
     fn drop(&mut self) {
         if let Some(key) = self.binding()

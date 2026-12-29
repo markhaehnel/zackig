@@ -211,3 +211,44 @@ fn login_apply_and_rollback_yield_with_ui_binding_intact() {
     assert!(!keys.login.get());
     keys.deny_release.set(None);
 }
+
+#[test]
+fn quit_drains_paused_rollback_before_releasing_runtime() {
+    use std::{
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+    let keys = Keys::default();
+    let mut runtime = Runtime::new(keys.clone());
+    let old = Config::default();
+    runtime.reload(old.clone()).unwrap();
+    let next = Config::parse(
+        "[general]\nhotkey='Ctrl+Alt+J'\nlaunch_at_login=true",
+        Host::MacOS,
+    )
+    .unwrap();
+    let (resume, wait) = async_channel::bounded(1);
+    keys.login_gate.replace(Some(wait));
+    keys.deny_release.set(Some(old.hotkey));
+    let reloads = zackig::Reloads::default();
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut work = Box::pin(reloads.apply(runtime, next.clone()));
+    resume.try_send(()).unwrap();
+    assert!(work.as_mut().poll(&mut cx).is_pending());
+    assert!(keys.login.get());
+    assert!(keys.registered(old.hotkey) && !keys.registered(next.hotkey));
+
+    drop(work); // The foreground watch task is cancelled first.
+    let mut shutdown = pin!(reloads.shutdown());
+    assert!(shutdown.as_mut().poll(&mut cx).is_pending());
+    assert!(keys.registered(old.hotkey));
+    let mut edit = pin!(reloads.apply(Runtime::new(keys.clone()), next.clone()));
+    assert!(matches!(edit.as_mut().poll(&mut cx), Poll::Ready(None)));
+    assert!(!keys.registered(next.hotkey));
+
+    keys.deny_release.set(None);
+    resume.try_send(()).unwrap();
+    assert!(shutdown.as_mut().poll(&mut cx).is_ready());
+    assert!(!keys.login.get());
+    assert!(!keys.registered(old.hotkey));
+}

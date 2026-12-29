@@ -1,5 +1,5 @@
 use crate::{
-    ConfigFile, Panel, Runtime,
+    ConfigFile, Panel, Reloads, Runtime,
     config_file::{NativeSettings, native_key},
 };
 use global_hotkey::HotKeyState;
@@ -91,7 +91,8 @@ pub(crate) struct Lifecycle {
     desktop: NativeDesktop,
     area: Option<zackig_core::WorkArea>,
     binding: Option<Shortcut>,
-    _reload: Task<()>,
+    reloads: std::rc::Rc<Reloads<NativeSettings>>,
+    watch_task: Task<()>,
     config_path: std::path::PathBuf,
     diagnostic: Option<Diagnostic>,
     _instance: Option<Instance>,
@@ -198,7 +199,9 @@ impl Panel {
         let config_path = file.path().to_owned();
         // One foreground task owns the manager. While login work runs on
         // the background executor, key dispatch keeps the previous binding.
-        let reload = cx.spawn_in(window, async move |panel, cx| {
+        let reloads = std::rc::Rc::new(Reloads::default());
+        let transactions = reloads.clone();
+        let watch_task = cx.spawn_in(window, async move |panel, cx| {
             let manage = file.manage_login;
             if manage {
                 runtime.initial_login(
@@ -215,7 +218,14 @@ impl Panel {
                     .spawn(async move { input.read() })
                     .await;
                 let result = match next {
-                    Ok(next) => runtime.reload_async(next).await,
+                    Ok(next) => {
+                        let Some((current, result)) = transactions.apply(runtime, next).await
+                        else {
+                            break;
+                        };
+                        runtime = current;
+                        result
+                    }
                     Err(error) => Err(error),
                 };
                 if panel
@@ -251,7 +261,8 @@ impl Panel {
             start: Instant::now(),
             desktop: NativeDesktop::new(window).expect("Expected a native GPUI window"),
             binding: None,
-            _reload: reload,
+            reloads,
+            watch_task,
             config_path,
             diagnostic: None,
             _instance: Some(instance),
@@ -261,7 +272,14 @@ impl Panel {
             activation: None,
         });
         cx.on_app_quit(|panel, _| {
-            panel.lifecycle.take();
+            if let Some(life) = panel.lifecycle.take() {
+                drop(life._watch);
+                drop(life.watch_task);
+                // GPUI limits returned quit futures to 200 ms. Drain here
+                // before it tears down the window. Only background login
+                // work can be pending, never another UI callback.
+                gpui_kit::block_on(life.reloads.shutdown());
+            }
             panel.session.apply(Event::Quit, Duration::ZERO);
             async {}
         })
