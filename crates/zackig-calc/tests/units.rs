@@ -152,3 +152,10 @@ fn fractional_named_units_match_symbols() {
         ("500".into(), "L".into())
     );
 }
+
+#[test]
+fn reciprocal_does_not_determine_m() {
+    assert_eq!(calc("1 / (2m)"), Outcome::Invalid(CalcError::AmbiguousUnit));
+    assert_eq!(converted("1 / (2 metres)"), ("0.5".into(), "m^-1".into()));
+    assert_eq!(converted("12 / (2 min)"), ("0.1".into(), "s^-1".into()));
+}

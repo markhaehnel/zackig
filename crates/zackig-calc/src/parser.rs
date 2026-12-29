@@ -143,6 +143,11 @@ impl Parser<'_> {
                         (Binary::Add | Binary::Sub, left, right) => {
                             left.compatible(right, &mut minutes)
                         }
+                        // A scalar numerator cannot distinguish inverse metres
+                        // from inverse minutes.
+                        (Binary::Div, Measure::Scalar, Measure::Ambiguous(_)) => {
+                            return Err(CalcError::AmbiguousUnit.into());
+                        }
                         // Products of measured values and powers use metres.
                         _ => Measure::Other,
                     });
