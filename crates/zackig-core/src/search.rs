@@ -55,8 +55,26 @@ impl Search {
         now: i64,
     ) -> Result<(), ActionError> {
         let receipt = result?;
-        self.get(&receipt.id).ok_or(ActionError::Unavailable)?;
-        self.learning.record(query, &receipt, now);
+        let app = self
+            .catalog
+            .0
+            .get(&receipt.id)
+            .filter(|app| self.eligible(app))
+            .ok_or(ActionError::Unavailable)?;
+        if query.len() <= 4096 {
+            let key = normalize_key(query);
+            let matched = ordinary(app, &key).is_some()
+                || self
+                    .aliases
+                    .get(&key)
+                    .is_some_and(|target| target == &app.key || target == &app.id_key);
+            if matched
+                || (key.chars().count() >= 4
+                    && one_edit(&key.chars().collect::<Vec<_>>(), &app.chars))
+            {
+                self.learning.record(query, &receipt, now);
+            }
+        }
         Ok(())
     }
 
@@ -309,5 +327,74 @@ mod tests {
         )
         .unwrap();
         assert_eq!(apps.rank("safaro", 0), [id("b"), id("a")]);
+    }
+
+    #[test]
+    fn ambiguous_app_shortcuts_promote_and_update_usage() {
+        use crate::{AppAction, Receipt};
+        for (query, first, chosen) in [
+            ("1p", "1Panel", "1Password"),
+            ("3d", "3D Builder", "3D Viewer"),
+            ("7-z", "7-Zebra", "7-Zip"),
+            ("3d v", "3D Vector", "3D Viewer"),
+            ("vs-", "VS-Alpha", "VS-Code"),
+            ("net.", "Net.A", "Net.B"),
+            ("c++", "C++ Builder", "C++ Tools"),
+        ] {
+            let mut apps = search(&[("a", first), ("b", chosen)], &Config::default());
+            assert_eq!(apps.rank(query, 0), [id("a"), id("b")]);
+            apps.record(
+                "9x",
+                Ok(Receipt {
+                    id: id("b"),
+                    action: AppAction::Open,
+                }),
+                0,
+            )
+            .unwrap();
+            assert_eq!(apps.learning.favorite("9x"), None);
+            apps.record(
+                query,
+                Ok(Receipt {
+                    id: id("b"),
+                    action: AppAction::Open,
+                }),
+                0,
+            )
+            .unwrap();
+            assert_eq!(apps.learning.favorite(query), Some(&id("b")), "{query}");
+            assert_eq!(apps.rank(query, 0), [id("b"), id("a")]);
+            assert_eq!(apps.learning.score(&id("b"), 0), 1.0);
+        }
+    }
+
+    #[test]
+    fn calculator_input_is_private_even_with_an_app_match() {
+        use crate::{AppAction, Receipt};
+        for query in [
+            "1kg",
+            "3+2",
+            "1 USD to EUR",
+            "8:00",
+            "ans/2",
+            "sqrt(3)",
+            "42",
+            "1.5m",
+            "2h 30min",
+        ] {
+            let mut apps = search(&[("a", query)], &Config::default());
+            assert_eq!(apps.rank(query, 0), [id("a")]);
+            apps.record(
+                query,
+                Ok(Receipt {
+                    id: id("a"),
+                    action: AppAction::Open,
+                }),
+                0,
+            )
+            .unwrap();
+            assert_eq!(apps.learning.favorite(query), None, "{query}");
+            assert_eq!(apps.learning.score(&id("a"), 0), 0.0);
+        }
     }
 }

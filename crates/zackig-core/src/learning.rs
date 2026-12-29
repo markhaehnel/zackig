@@ -53,21 +53,47 @@ impl Latch {
     }
 }
 
+// A receipt confirms an app selection, but an app can share a name
+// with an expression. Keep calculator-like input out of both tables.
+fn app_key(key: &str) -> bool {
+    let first = key
+        .split(|c: char| !c.is_alphabetic())
+        .next()
+        .unwrap_or_default();
+    if matches!(first, "ans" | "today" | "now" | "pi" | "π")
+        || !key.contains(char::is_alphabetic)
+        || key.contains(['(', ')', '=', ':', '%', '/', '*', '^', '×', '÷'])
+    {
+        return false;
+    }
+    if key.starts_with(char::is_numeric) {
+        // Allow app prefixes like 1p, 3d viewer and 7-zip. Reject
+        // arithmetic, conversions, mixed quantities and unit suffixes.
+        let suffix = key.trim_start_matches(char::is_numeric);
+        let suffix = suffix.strip_prefix('-').unwrap_or(suffix);
+        let unit = suffix.split_whitespace().next().unwrap_or_default();
+        const UNITS: &[&str] = &[
+            "g", "kg", "mg", "m", "cm", "mm", "km", "in", "ft", "h", "min", "s", "ms", "l", "ml",
+            "b", "kb", "mb", "gb", "gib", "usd", "eur", "gbp",
+        ];
+        return suffix.starts_with(char::is_alphabetic)
+            && suffix.chars().all(|c| c.is_alphabetic() || c == ' ')
+            && !UNITS.contains(&unit)
+            && !suffix
+                .split_whitespace()
+                .any(|token| matches!(token, "in" | "to"));
+    }
+    !key.contains(char::is_numeric) || !key.contains(['+', '-'])
+}
+
 impl Learning {
-    /// Store only app-like keys. Err on the side of skipping ambiguous
-    /// selections such as quantities, clock times and calculator keywords.
+    /// Record a confirmed selection from the matching application rows.
     pub fn record(&mut self, query: &str, receipt: &Receipt, now: i64) {
         if receipt.action == AppAction::Reveal || query.len() > 4096 {
             return;
         }
         let key = normalize_key(query);
-        if !key.starts_with(char::is_alphabetic)
-            || !key.chars().all(|c| c.is_alphanumeric() || c == ' ')
-            || matches!(
-                key.split_whitespace().next(),
-                Some("ans" | "today" | "now" | "pi" | "π")
-            )
-        {
+        if !app_key(&key) {
             return;
         }
         let id = &receipt.id;
