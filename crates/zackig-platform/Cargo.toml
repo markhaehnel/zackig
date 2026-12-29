@@ -18,7 +18,7 @@ plist = "1"
 tempfile = "3"
 core-graphics = "0.24"
 core-foundation = "0.10"
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSURL", "NSGeometry", "NSArray", "NSEnumerator"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSObjCRuntime", "NSURL", "NSGeometry", "NSArray", "NSEnumerator"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSImageRep", "NSGraphicsContext", "NSImage", "objc2-core-graphics", "NSApplication", "NSWindow", "NSView", "libc", "NSResponder", "NSWorkspace", "NSRunningApplication", "NSScreen", "NSEvent", "objc2-core-foundation"] }
 
 [target.'cfg(windows)'.dependencies]

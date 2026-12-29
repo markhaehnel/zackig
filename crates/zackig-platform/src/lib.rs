@@ -279,7 +279,7 @@ fn visit(
     }
     let mut pending = vec![root.to_owned()];
     while let Some(path) = pending.pop() {
-        if !local(&path) || inspect(&path) || !path.is_dir() {
+        if (path != root && !local(&path)) || inspect(&path) || (path != root && !path.is_dir()) {
             continue;
         }
         let entries = match path.read_dir() {
@@ -287,7 +287,14 @@ fn visit(
             Err(_) if path != root => continue,
             Err(_) => return Err(ScanError),
         };
-        let mut children: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        let mut children = Vec::new();
+        for entry in entries {
+            match entry {
+                Ok(child) => children.push(child.path()),
+                Err(_) if path != root => continue,
+                Err(_) => return Err(ScanError),
+            }
+        }
         children.sort_unstable();
         pending.extend(children.into_iter().rev());
     }

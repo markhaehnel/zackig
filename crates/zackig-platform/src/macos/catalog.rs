@@ -9,7 +9,7 @@ use core_graphics::{
 use foreign_types::ForeignType;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2_app_kit::NSWorkspace;
-use objc2_foundation::{NSString, NSURL};
+use objc2_foundation::{NSComparisonResult, NSString, NSURL};
 use std::{
     fs,
     io::Read,
@@ -59,32 +59,54 @@ impl Volumes {
     }
 
     fn local(&self, path: &Path) -> bool {
+        self.probe(path).unwrap_or(false)
+    }
+
+    fn probe(&self, path: &Path) -> Result<bool, ScanError> {
         if !path.is_absolute() {
-            return false;
+            return Ok(false);
         }
         let mut prefix = PathBuf::new();
         for part in path.components() {
             if part == std::path::Component::ParentDir {
-                return false;
+                return Ok(false);
             }
             prefix.push(part);
             // System temporary directories are commonly spelled /var or /tmp.
             if prefix == Path::new("/var") || prefix == Path::new("/tmp") {
                 prefix = Path::new("/private").join(part);
             }
-            if self.0.iter().any(|remote| prefix.starts_with(remote)) {
-                return false;
+            if self.0.iter().any(|remote| same_mount_path(&prefix, remote)) {
+                return Ok(false);
             }
-            let Ok(meta) = prefix.symlink_metadata() else {
-                return false;
+            let meta = match prefix.symlink_metadata() {
+                Ok(metadata) => metadata,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(_) => return Err(ScanError),
             };
             const SF_DATALESS: u32 = 0x40000000;
             if meta.is_symlink() || meta.st_flags() & SF_DATALESS != 0 {
-                return false;
+                return Ok(false);
             }
         }
-        true
+        Ok(true)
     }
+}
+
+// Called at every component boundary before metadata lookup. Conservatively
+// treat spelling variants as the same mount even on case-sensitive volumes.
+fn same_mount_path(prefix: &Path, mount: &Path) -> bool {
+    let (Some(a), Some(b)) = (prefix.to_str(), mount.to_str()) else {
+        return true;
+    };
+    if a.is_ascii() && b.is_ascii() {
+        return a.eq_ignore_ascii_case(b);
+    }
+    autoreleasepool(|_| {
+        let a = NSString::from_str(a).decomposedStringWithCanonicalMapping();
+        let b = NSString::from_str(b).decomposedStringWithCanonicalMapping();
+        a.caseInsensitiveCompare(&b) == NSComparisonResult::Same
+    })
 }
 
 pub fn local(path: &Path) -> bool {
@@ -103,18 +125,25 @@ pub fn roots() -> Vec<PathBuf> {
     paths
 }
 
+fn scan_installed_root(
+    apps: &mut Registrations,
+    volumes: &Volumes,
+    root: &Path,
+) -> Result<(), ScanError> {
+    // Optional roots may be absent or excluded. A metadata error must
+    // abort the replacement snapshot instead of silently dropping apps.
+    if volumes.probe(root)? {
+        visit(root, |p| volumes.local(p), |p| inspect(apps, p, volumes))?;
+    }
+    Ok(())
+}
+
 pub fn scan(paths: &[PathBuf], installed: bool) -> Result<Registrations, ScanError> {
     let mut apps = Registrations::default();
     let volumes = Volumes::snapshot()?;
     if installed {
         for root in roots() {
-            if volumes.local(&root) {
-                visit(
-                    &root,
-                    |p| volumes.local(p),
-                    |p| inspect(&mut apps, p, &volumes),
-                )?;
-            }
+            scan_installed_root(&mut apps, &volumes, &root)?;
         }
         // Public Launch Services lookups are per-handler. Query representative
         // schemes and file types without opening a resource or walking a volume.
@@ -265,6 +294,39 @@ pub fn icon(target: Target) -> Option<IconBytes> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn case_variant_mount_is_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let alias = root.join("mounted");
+        fs::create_dir(&alias).unwrap();
+        let volumes = Volumes(vec![root.join("Mounted")]);
+        assert!(!volumes.local(&alias));
+        let alias = root.join("a\u{308}pps");
+        fs::create_dir(&alias).unwrap();
+        let volumes = Volumes(vec![root.join("Äpps")]);
+        assert!(!volumes.local(&alias));
+    }
+
+    #[test]
+    fn installed_root_metadata_failure_aborts_scan() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let volumes = Volumes(vec![root.join("excluded")]);
+        let mut apps = Registrations::default();
+        fs::create_dir(root.join("excluded")).unwrap();
+        for path in [root.join("missing"), root.join("excluded")] {
+            assert!(scan_installed_root(&mut apps, &volumes, &path).is_ok());
+        }
+        // Exercise an actual metadata error even when running as root.
+        let broken = root.join("a".repeat(4096));
+        assert_ne!(
+            broken.symlink_metadata().unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert!(scan_installed_root(&mut apps, &volumes, &broken).is_err());
+    }
 
     #[test]
     fn remote_volume_is_pruned_before_inspection() {
