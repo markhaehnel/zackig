@@ -40,6 +40,8 @@ fn witness(root: PathBuf) {
                 let start = Instant::now();
                 let ready = root.join(format!("ready-{}", std::process::id()));
                 let mut minimized = false;
+                #[cfg(windows)]
+                let mut preferred = None;
                 while root.exists()
                     && !root.join("quit").exists()
                     && start.elapsed() < Duration::from_secs(60)
@@ -60,7 +62,19 @@ fn witness(root: PathBuf) {
                         if !ready.exists() && (one || two) {
                             fs::write(&ready, if two { "two" } else { "one" }).unwrap();
                         }
+                        #[cfg(windows)]
+                        if preferred.is_none() && (one || two) && root.join("record").exists() {
+                            preferred = Some(two);
+                            fs::write(root.join("recorded"), "").unwrap();
+                        }
                         if !minimized && root.join("minimize").exists() {
+                            #[cfg(windows)]
+                            {
+                                let (recent, other) = if preferred.unwrap() { (last, first) } else { (first, last) };
+                                recent.update(cx, |_, w, _| win::minimize(w)).unwrap();
+                                other.update(cx, |_, w, _| win::check_visible(w)).unwrap();
+                            }
+                            #[cfg(target_os = "macos")]
                             for h in [first, last] {
                                 h.update(cx, |_, w, _| w.minimize_window()).unwrap();
                             }
@@ -70,6 +84,12 @@ fn witness(root: PathBuf) {
                             if !one && !two {
                                 let _ = fs::write(root.join("away"), "");
                             } else if root.join("away").exists() {
+                                #[cfg(windows)]
+                                {
+                                    assert_eq!(preferred, Some(two), "restored wrong sibling");
+                                    let recent = if two { last } else { first };
+                                    recent.update(cx, |_, w, _| win::check_visible(w)).unwrap();
+                                }
                                 let _ = fs::write(root.join("back"), "");
                             }
                         }
@@ -91,6 +111,8 @@ fn wait(condition: impl Fn() -> bool) -> bool {
         if start.elapsed() >= Duration::from_secs(8) {
             return false;
         }
+        #[cfg(windows)]
+        win::pump();
         std::thread::sleep(Duration::from_millis(50));
     }
     true
@@ -132,13 +154,15 @@ fn exercise(exe: PathBuf) {
 }
 
 fn check(root: &Path, target: &Path) {
+    #[cfg(windows)]
+    let _tracker = zackig_platform::ForegroundTracker::install();
     let discovery = Discovery::default();
     let catalog = discovery.scan_roots(&[root.to_owned()]).unwrap();
     let id = catalog.entries().next().unwrap().id.clone();
-    let dispatch = |op| discovery.dispatch(&id, op, false, || true);
+    let dispatch = |op| discovery.dispatch(&id, op, false, |_| true);
     let unknown = AppId("package:ZackigMissing_123!App".into());
     assert_eq!(
-        discovery.dispatch(&unknown, AppAction::Open, false, || true),
+        discovery.dispatch(&unknown, AppAction::Open, false, |_| true),
         Err(ActionError::Unavailable)
     );
     let moved = root.join("Moved");
@@ -146,7 +170,7 @@ fn check(root: &Path, target: &Path) {
     assert_eq!(dispatch(AppAction::Open), Err(ActionError::Unavailable));
     fs::rename(moved, target).unwrap();
     assert_eq!(
-        discovery.dispatch(&id, AppAction::Open, false, || false),
+        discovery.dispatch(&id, AppAction::Open, false, |_| false),
         Err(ActionError::Unavailable)
     );
     let count = || {
@@ -159,8 +183,15 @@ fn check(root: &Path, target: &Path) {
     assert_eq!(dispatch(AppAction::Open).unwrap().id, id);
     assert!(wait(|| count() == 1), "witness did not take focus");
     assert_eq!(dispatch(AppAction::Open).unwrap().id, id);
+    #[cfg(windows)]
+    let _driver = {
+        fs::write(root.join("record"), "").unwrap();
+        assert!(wait(|| root.join("recorded").exists()));
+        win::pump();
+        win::Driver::activate()
+    };
     fs::write(root.join("minimize"), "").unwrap();
-    assert!(wait(|| root.join("away").exists()), "minimize both windows");
+    assert!(wait(|| root.join("away").exists()), "minimize witness");
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(dispatch(AppAction::Open).unwrap().id, id);
     let restored = wait(|| root.join("back").exists());
@@ -169,10 +200,90 @@ fn check(root: &Path, target: &Path) {
     assert!(restored);
     assert_eq!(count(), 1);
     fs::remove_file(root.join("minimize")).unwrap();
+    #[cfg(windows)]
+    fs::remove_file(root.join("record")).unwrap();
     assert_eq!(dispatch(AppAction::New).unwrap().action, AppAction::New);
     assert!(wait(|| count() == 2), "second instance");
     fs::write(root.join("quit"), "").unwrap();
     assert!(wait(|| count() == 0));
     std::thread::sleep(Duration::from_millis(500));
     println!("Native action witness passed");
+}
+
+#[cfg(windows)]
+mod win {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use std::ptr::{null, null_mut};
+    use windows_sys::{
+        Win32::{Foundation::HWND, UI::WindowsAndMessaging::*},
+        w,
+    };
+
+    fn hwnd(window: &gpui_kit::Window) -> HWND {
+        let RawWindowHandle::Win32(raw) = HasWindowHandle::window_handle(window).unwrap().as_raw()
+        else {
+            unreachable!()
+        };
+        raw.hwnd.get() as HWND
+    }
+
+    pub fn minimize(window: &gpui_kit::Window) {
+        // SAFETY: minimize our own window without activating its sibling.
+        unsafe {
+            ShowWindow(hwnd(window), SW_SHOWMINNOACTIVE);
+            assert_ne!(IsIconic(hwnd(window)), 0);
+        }
+    }
+
+    pub fn check_visible(window: &gpui_kit::Window) {
+        unsafe {
+            assert_ne!(IsWindowVisible(hwnd(window)), 0);
+            assert_eq!(IsIconic(hwnd(window)), 0);
+        }
+    }
+
+    // The test driver stands in for Zackig, keeping the other witness
+    // window visible but inactive while the last active one is minimized.
+    pub struct Driver(HWND);
+    impl Driver {
+        pub fn activate() -> Self {
+            unsafe {
+                let hwnd = CreateWindowExW(
+                    0,
+                    w!("STATIC"),
+                    null(),
+                    WS_VISIBLE | WS_POPUP,
+                    30,
+                    30,
+                    50,
+                    50,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null(),
+                );
+                assert!(!hwnd.is_null());
+                SetForegroundWindow(hwnd);
+                assert_eq!(GetForegroundWindow(), hwnd);
+                Self(hwnd)
+            }
+        }
+    }
+    impl Drop for Driver {
+        fn drop(&mut self) {
+            unsafe {
+                DestroyWindow(self.0);
+            }
+        }
+    }
+
+    pub fn pump() {
+        // Deliver out-of-context foreground events to our installing thread.
+        unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                DispatchMessageW(&msg);
+            }
+        }
+    }
 }

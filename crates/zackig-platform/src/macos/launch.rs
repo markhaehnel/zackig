@@ -1,5 +1,5 @@
 use super::catalog;
-use crate::Target;
+use crate::{DispatchStage, Target};
 use block2::RcBlock;
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
@@ -12,7 +12,7 @@ pub(crate) fn dispatch(
     target: Target,
     action: AppAction,
     precise: bool,
-    current: impl Fn() -> bool,
+    current: impl Fn(DispatchStage) -> bool,
 ) -> Result<(), ActionError> {
     let Target::File(path) = target else {
         return Err(ActionError::Unavailable);
@@ -23,7 +23,7 @@ pub(crate) fn dispatch(
     autoreleasepool(|_| {
         let workspace = NSWorkspace::sharedWorkspace();
         let name = NSString::from_str(path.to_str().ok_or(ActionError::Unavailable)?);
-        if !current() {
+        if !current(DispatchStage::Submit) {
             return Err(ActionError::Unavailable);
         }
         if action == AppAction::Reveal {
@@ -55,32 +55,52 @@ pub(crate) fn dispatch(
                     .map(|app| app.processIdentifier());
                 let _ = tx.send(pid);
             });
-        // Launch Services sends reopen to an already-running application.
-        workspace.openApplicationAtURL_configuration_completionHandler(
-            &url,
-            &config,
-            Some(&completion),
-        );
-        let pid = rx
-            .recv_timeout(Duration::from_secs(30))
-            .ok()
-            .flatten()
-            .ok_or(ActionError::Failed)?;
-        if precise
-            && action == AppAction::Open
-            && workspace
-                .frontmostApplication()
-                .is_some_and(|app| app.processIdentifier() == pid)
-        {
-            raise_window(pid);
-        }
-        Ok(())
+        open_checked(
+            &current,
+            || {
+                // Launch Services sends reopen to an already-running application.
+                workspace.openApplicationAtURL_configuration_completionHandler(
+                    &url,
+                    &config,
+                    Some(&completion),
+                );
+                rx.recv_timeout(Duration::from_secs(30))
+                    .ok()
+                    .flatten()
+                    .ok_or(ActionError::Failed)
+            },
+            |pid| {
+                if precise && action == AppAction::Open {
+                    raise_window(pid, || {
+                        current(DispatchStage::FollowUp)
+                            && workspace
+                                .frontmostApplication()
+                                .is_some_and(|app| app.processIdentifier() == pid)
+                    });
+                }
+            },
+        )
     })
+}
+
+fn open_checked(
+    current: impl Fn(DispatchStage) -> bool,
+    submit: impl FnOnce() -> Result<i32, ActionError>,
+    follow_up: impl FnOnce(i32),
+) -> Result<(), ActionError> {
+    if !current(DispatchStage::Submit) {
+        return Err(ActionError::Unavailable);
+    }
+    let pid = submit()?;
+    if current(DispatchStage::FollowUp) {
+        follow_up(pid);
+    }
+    Ok(())
 }
 
 // AXIsProcessTrusted never prompts. If consent is absent, revoked, or the
 // application doesn't implement AX, ordinary activation above still succeeds.
-fn raise_window(pid: i32) {
+fn raise_window(pid: i32, authorized: impl Fn() -> bool) {
     use core_foundation::{
         base::{CFType, CFTypeRef, TCFType},
         boolean::CFBoolean,
@@ -105,7 +125,7 @@ fn raise_window(pid: i32) {
     // SAFETY: wrap Create/Copy results under the create rule, keep owners
     // alive while borrowing the attributes. Never ask for trust with options.
     unsafe {
-        if !AXIsProcessTrusted() {
+        if !authorized() || !AXIsProcessTrusted() {
             return;
         }
         let raw = AXUIElementCreateApplication(pid);
@@ -125,16 +145,67 @@ fn raise_window(pid: i32) {
                 continue;
             }
             let window = CFType::wrap_under_create_rule(raw);
+            if !authorized() {
+                return;
+            }
             AXUIElementSetAttributeValue(
                 window.as_CFTypeRef(),
                 CFString::new("AXMinimized").as_concrete_TypeRef(),
                 CFBoolean::false_value().as_CFTypeRef(),
             );
+            if !authorized() {
+                return;
+            }
             AXUIElementPerformAction(
                 window.as_CFTypeRef(),
                 CFString::new("AXRaise").as_concrete_TypeRef(),
             );
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn cancellation_fences_submit_and_late_ax() {
+        let authorized = Cell::new(true);
+        assert_eq!(
+            open_checked(
+                |_| false,
+                || panic!("canceled before submission"),
+                |_| panic!("canceled before AX")
+            ),
+            Err(ActionError::Unavailable)
+        );
+        assert_eq!(
+            open_checked(
+                |_| authorized.get(),
+                || {
+                    authorized.set(false);
+                    Ok(42)
+                },
+                |_| panic!("superseded during callback")
+            ),
+            Ok(())
+        );
+        let raised = Cell::new(false);
+        authorized.set(true);
+        open_checked(
+            |stage| authorized.get() || stage == DispatchStage::FollowUp,
+            || {
+                authorized.set(false);
+                Ok(42)
+            },
+            |pid| raised.set(pid == 42),
+        )
+        .unwrap();
+        assert!(
+            raised.get(),
+            "destination blur still permits authorized follow-up"
+        );
     }
 }

@@ -105,6 +105,8 @@ fn tray(tx: async_channel::Sender<String>) -> gpui_kit::Result<tray_icon::TrayIc
 }
 
 pub(crate) struct Lifecycle {
+    #[cfg(windows)]
+    _foreground: zackig_platform::ForegroundTracker,
     expiry: Option<Task<()>>,
     start: Instant,
     pub(crate) desktop: NativeDesktop,
@@ -278,6 +280,8 @@ impl Panel {
             }
         });
         self.lifecycle = Some(Lifecycle {
+            #[cfg(windows)]
+            _foreground: zackig_platform::ForegroundTracker::install(),
             expiry: None,
             start: Instant::now(),
             desktop: NativeDesktop::new(window).expect("Expected a native GPUI window"),

@@ -222,8 +222,13 @@ impl Panel {
                 .background_executor()
                 .spawn(async move {
                     request.dispatch(|id, op| {
-                        discovery.dispatch(id, op, precise, || {
-                            worker.upgrade().is_some_and(|t| t.load(Ordering::Acquire))
+                        discovery.dispatch(id, op, precise, |stage| {
+                            // A blur blocks submission. Only an outstanding token
+                            // permits post-launch work for the active destination.
+                            worker.upgrade().is_some_and(|t| {
+                                stage == zackig_platform::DispatchStage::FollowUp
+                                    || t.load(Ordering::Acquire)
+                            })
                         })
                     })
                 })

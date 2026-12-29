@@ -16,9 +16,18 @@ pub use window::NativeDesktop;
 #[cfg(windows)]
 use windows::{catalog, launch, window};
 
+#[cfg(windows)]
+pub use windows::launch::ForegroundTracker;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum DispatchStage {
+    Submit,
+    FollowUp,
+}
+
 pub trait Desktop {
     fn dispatch(&self, id: &AppId, action: AppAction) -> Result<Receipt, ActionError> {
-        self.discovery().dispatch(id, action, false, || true)
+        self.discovery().dispatch(id, action, false, |_| true)
     }
     fn discovery(&self) -> &Discovery;
     fn scan(&self, paths: &[PathBuf]) -> Result<Catalog, ScanError> {
@@ -247,7 +256,7 @@ impl Discovery {
         id: &AppId,
         action: AppAction,
         precise: bool,
-        current: impl Fn() -> bool,
+        current: impl Fn(DispatchStage) -> bool,
     ) -> Result<Receipt, ActionError> {
         let target = self.target(id).ok_or(ActionError::Unavailable)?;
         launch::dispatch(id, target, action, precise, current)?;
