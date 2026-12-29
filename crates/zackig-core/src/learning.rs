@@ -53,6 +53,67 @@ impl Latch {
     }
 }
 
+// Temporary privacy guard until the calculator can classify input. Replace
+// this and app_key together with the parser's classification at integration.
+fn quantity_unit(word: &str) -> bool {
+    const SYMBOLS: &[&str] = &[
+        "g", "kg", "mg", "lb", "oz", "m", "cm", "mm", "km", "in", "ft", "mi", "yd", "h", "min",
+        "s", "ms", "l", "ml", "mph", "kph", "b", "kb", "mb", "gb", "tb", "kib", "mib", "gib",
+        "tib", "usd", "eur", "gbp",
+    ];
+    const NAMES: &[&str] = &[
+        "sec",
+        "second",
+        "minute",
+        "hr",
+        "hour",
+        "day",
+        "week",
+        "month",
+        "year",
+        "inch",
+        "inches",
+        "foot",
+        "feet",
+        "mile",
+        "yard",
+        "square",
+        "cubic",
+        "acre",
+        "ounce",
+        "pound",
+        "ton",
+        "tonne",
+        "gallon",
+        "pint",
+        "quart",
+        "degree",
+        "celsius",
+        "fahrenheit",
+        "kelvin",
+        "dollar",
+        "euro",
+    ];
+    const BASES: &[&str] = &[
+        "meter", "metre", "liter", "litre", "gram", "second", "bit", "byte",
+    ];
+    const PREFIXES: &[&str] = &[
+        "nano", "micro", "milli", "centi", "deci", "kilo", "mega", "giga", "tera", "kibi", "mebi",
+        "gibi", "tebi",
+    ];
+    let singular = word.strip_suffix('s').unwrap_or(word);
+    SYMBOLS.contains(&word)
+        || SYMBOLS.contains(&singular)
+        || NAMES.contains(&word)
+        || NAMES.contains(&singular)
+        || BASES.contains(&singular)
+        || PREFIXES.iter().any(|prefix| {
+            singular
+                .strip_prefix(prefix)
+                .is_some_and(|base| BASES.contains(&base))
+        })
+}
+
 // A receipt confirms an app selection, but an app can share a name
 // with an expression. Keep calculator-like input out of both tables.
 fn app_key(key: &str) -> bool {
@@ -72,13 +133,9 @@ fn app_key(key: &str) -> bool {
         let suffix = key.trim_start_matches(char::is_numeric);
         let suffix = suffix.strip_prefix('-').unwrap_or(suffix);
         let unit = suffix.split_whitespace().next().unwrap_or_default();
-        const UNITS: &[&str] = &[
-            "g", "kg", "mg", "m", "cm", "mm", "km", "in", "ft", "h", "min", "s", "ms", "l", "ml",
-            "b", "kb", "mb", "gb", "gib", "usd", "eur", "gbp",
-        ];
         return suffix.starts_with(char::is_alphabetic)
             && suffix.chars().all(|c| c.is_alphabetic() || c == ' ')
-            && !UNITS.contains(&unit)
+            && !quantity_unit(unit)
             && !suffix
                 .split_whitespace()
                 .any(|token| matches!(token, "in" | "to"));

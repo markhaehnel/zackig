@@ -373,6 +373,18 @@ mod tests {
         use crate::{AppAction, Receipt};
         for query in [
             "1kg",
+            "2hours",
+            "1inch",
+            "3inches",
+            "6feet",
+            "15minutes",
+            "9kilometres",
+            "4liters",
+            "2megabytes",
+            "13GiB",
+            "12pounds",
+            "1day",
+            "3square meters",
             "3+2",
             "1 USD to EUR",
             "8:00",
