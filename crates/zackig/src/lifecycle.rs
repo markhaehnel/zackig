@@ -71,6 +71,7 @@ fn open(
             if let Some(index) = index {
                 panel.index = index;
                 panel.discover = true;
+                panel.rates.resident = true;
             }
             panel
         })

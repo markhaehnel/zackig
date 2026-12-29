@@ -13,4 +13,7 @@ pub use store::{Store, StoreError};
 
 mod rates;
 mod worker;
-pub use rates::RateCache;
+pub use rates::{
+    FeedError, Frankfurter, Https, RateCache, RateSource, Refresh, RefreshAction, Transport,
+    fetch_once,
+};
