@@ -72,6 +72,20 @@ impl Session {
         }
     }
 
+    /// Recompute a hidden draft's deadline from the original dismissal.
+    pub fn configure(
+        &mut self,
+        timeout: Duration,
+        history_size: usize,
+    ) -> Option<(Activation, Duration)> {
+        self.history.resize(history_size);
+        self.expiry = self
+            .expiry
+            .map(|(id, at)| (id, at.saturating_sub(self.timeout).saturating_add(timeout)));
+        self.timeout = timeout;
+        self.expiry
+    }
+
     pub fn edit(&mut self, query: String) {
         self.history.exit();
         self.query = query;

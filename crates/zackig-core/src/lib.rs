@@ -5,3 +5,5 @@ pub use history::*;
 
 mod layout;
 pub use layout::*;
+mod config;
+pub use config::*;

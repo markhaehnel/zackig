@@ -1,0 +1,42 @@
+# Zackig reloads this file when saved. Invalid edits keep the previous settings.
+# Open it from the tray or menu bar, or press Command/Control + comma in Zackig.
+
+[general]
+# Combine Ctrl, Alt (Option), Shift or Cmd (Win) with Space, A-Z, 0-9 or F1-F12.
+hotkey = "Alt+Space"
+launch_at_login = false
+
+[appearance]
+theme = "system" # system, light, dark
+
+[window]
+display = "primary" # primary, focused, cursor
+
+[search]
+restore_timeout_seconds = 30 # 0 disables draft restoration
+history_size = 50 # 0 to 50, kept in memory only
+
+[calculator]
+output_locale = "system" # system or a language tag such as de-DE
+clipboard_locale = "system"
+precision = 10 # 1 to 100 significant digits for approximations
+
+[currency]
+enabled = false # Opt in to daily exchange rate downloads.
+
+[applications]
+additional_paths = []
+exclude = []
+
+[aliases]
+# code = "Visual Studio Code"
+
+# Platform tables override matching shared settings, e.g. [windows.general].
+[macos]
+precise_window_control = false
+
+[macos.aliases]
+# term = "Rio"
+
+[windows.aliases]
+# term = "Windows Terminal"

@@ -1,0 +1,143 @@
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashSet,
+    fs,
+    rc::Rc,
+};
+use zackig::{ConfigFile, Runtime, SettingsBackend};
+use zackig_core::{Appearance, Config, Display, Host, Shortcut};
+
+#[derive(Default, Clone)]
+struct Keys {
+    active: Rc<RefCell<HashSet<Shortcut>>>,
+    login: Rc<Cell<bool>>,
+    deny_login: Rc<Cell<bool>>,
+    deny_release: Rc<Cell<Option<Shortcut>>>,
+}
+impl Keys {
+    fn registered(&self, key: Shortcut) -> bool {
+        self.active.borrow().contains(&key)
+    }
+}
+impl SettingsBackend for Keys {
+    fn reserve(&self, key: Shortcut) -> bool {
+        self.active.borrow_mut().insert(key)
+    }
+    fn release(&self, key: Shortcut) -> bool {
+        self.deny_release.get() != Some(key) && self.active.borrow_mut().remove(&key)
+    }
+    fn login(&self, enable: bool) -> bool {
+        if self.deny_login.get() {
+            return false;
+        }
+        self.login.set(enable);
+        true
+    }
+}
+
+#[test]
+fn atomic_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = ConfigFile::create(dir.path()).unwrap();
+    let old = file.read().unwrap();
+    assert_eq!(old.hotkey, Config::parse("", Host::MacOS).unwrap().hotkey);
+    assert_eq!(old.display, Display::Primary);
+    assert_eq!(old.theme, Appearance::System);
+    assert_eq!(
+        (old.restore_timeout_seconds, old.history_size, old.precision),
+        (30, 50, 10)
+    );
+    assert!(!old.launch_at_login && !old.currency_enabled && !old.precise_window_control);
+    assert_eq!(old.output_locale, "system");
+    assert_eq!(old.clipboard_locale, "system");
+    let keys = Keys::default();
+    let mut runtime = Runtime::new(keys.clone());
+    runtime.reload(old.clone()).unwrap();
+    let tmp = dir.path().join("replacement");
+    fs::write(
+        &tmp,
+        "[appearance]\ntheme='dark'\n[general]\nhotkey='Ctrl+Alt+Shift+K'\nlaunch_at_login=true",
+    )
+    .unwrap();
+    fs::rename(tmp, file.path()).unwrap();
+    let next = ConfigFile::create(dir.path()).unwrap().read().unwrap();
+    assert_eq!(next.theme, Appearance::Dark);
+    assert!(keys.reserve(next.hotkey));
+    assert_eq!(runtime.reload(next.clone()).unwrap_err().line, 4);
+    assert_eq!(runtime.config(), &old);
+    assert!(keys.registered(old.hotkey));
+    assert!(!keys.login.get());
+    assert!(keys.release(next.hotkey));
+    keys.deny_login.set(true);
+    assert!(runtime.reload(next.clone()).is_err());
+    assert!(!keys.registered(next.hotkey));
+    assert!(keys.registered(old.hotkey));
+    assert_eq!(runtime.config(), &old);
+    keys.deny_login.set(false);
+    keys.deny_release.set(Some(old.hotkey));
+    assert!(runtime.reload(next.clone()).is_err());
+    assert_eq!(runtime.config(), &old);
+    assert!(!keys.login.get());
+    assert!(keys.registered(old.hotkey));
+    assert!(!keys.registered(next.hotkey));
+    keys.deny_release.set(None);
+    runtime.reload(next.clone()).unwrap();
+    assert_eq!(runtime.config(), &next);
+    assert!(!keys.registered(old.hotkey));
+    assert!(keys.login.get());
+    drop(runtime);
+    assert!(!keys.registered(next.hotkey));
+}
+
+#[test]
+fn atomic_reload_validation() {
+    let text =
+        "[aliases]\nTerm='Shared'\n[macos.aliases]\nTerm='Rio'\n[windows.window]\ndisplay='cursor'";
+    let mac = Config::parse(text, Host::MacOS).unwrap();
+    assert_eq!(mac.aliases["term"], "Rio");
+    let win = Config::parse(text, Host::Windows).unwrap();
+    assert_eq!(win.aliases["term"], "Shared");
+    assert_eq!(win.display, Display::Cursor);
+    for text in [
+        "[aliases]\nV='One'\n' v '='Two'",
+        "[aliases]\n'é'='One'\n'e\u{301}'='Two'",
+        "[search]\nhistory_size=-1",
+        "[aliases]\nterm='One'\n[windows.aliases]\nTERM='Two'",
+        "[calculator]\noutput_locale='en!!'",
+        "[macos]\nprecise_window_control=0",
+        "[applications]\nexclude=['Good',2]",
+        "[general]\nhotkey='x'",
+        "[calculator]\nprecision=0",
+        "[windows.window]\ndisplay='wrong'",
+        "[appearance]\ntheme='secret",
+        "[currency]\nenabled=1",
+        "[general]\nlaunch_at_logon=true",
+    ] {
+        let diagnostic = Config::parse(text, Host::MacOS).unwrap_err();
+        assert!(
+            diagnostic.line >= 2 && diagnostic.column >= 1,
+            "{diagnostic:?}"
+        );
+        assert!(!diagnostic.message.contains("secret"));
+    }
+}
+
+#[test]
+fn atomic_reload_retention() {
+    use std::time::Duration;
+    use zackig_core::{Direction, Event, Session};
+    let mut session = Session::default();
+    let now = Duration::from_secs(8);
+    session.apply(Event::Open(None), now);
+    session.edit("first".into());
+    session.apply(Event::Completed { restore: false }, now);
+    session.apply(Event::Open(None), now);
+    session.edit("draft".into());
+    session.apply(Event::Escape, now);
+    let (id, deadline) = session.configure(Duration::ZERO, 0).unwrap();
+    assert_eq!(deadline, now);
+    session.apply(Event::Expire(id), now);
+    session.apply(Event::Open(None), now);
+    assert_eq!(session.query(), "");
+    assert!(!session.navigate(Direction::Up));
+}

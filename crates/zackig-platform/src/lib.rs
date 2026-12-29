@@ -112,3 +112,8 @@ mod tests {
         assert!(targets.take(b).is_none());
     }
 }
+
+#[cfg(target_os = "macos")]
+pub use macos::resident::{open_config, owns_login, set_login};
+#[cfg(windows)]
+pub use windows::resident::{open_config, owns_login, set_login};

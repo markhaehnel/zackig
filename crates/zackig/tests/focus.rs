@@ -4,7 +4,7 @@ use global_hotkey::{
     GlobalHotKeyManager,
     hotkey::{Code, HotKey, Modifiers},
 };
-use gpui_kit::{AppContext, Bounds, WindowBounds, WindowOptions, px, size};
+use gpui_kit::{AppContext, Bounds, WindowBounds, WindowOptions, component::ActiveTheme, px, size};
 use std::{
     io::{BufRead, BufReader, Write},
     process::{Child, Command, Stdio},
@@ -49,6 +49,7 @@ fn child() {
     #[cfg(windows)]
     if role == "conflict" {
         // Wait until the foreground witness can grant this exact process.
+        println!("waiting");
         let mut line = String::new();
         std::io::stdin().read_line(&mut line).unwrap();
         assert_eq!(line.trim(), "start");
@@ -61,7 +62,9 @@ fn child() {
     gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
         let task = if let Some(guard) = guard {
-            start(cx, guard, chord())
+            let file=zackig::ConfigFile::create(&std::env::current_dir().unwrap()).unwrap();
+            assert_eq!(file.read().unwrap().hotkey.key, Code::KeyJ);
+            start(cx, guard, file)
         } else {
             let mut bounds = Bounds::centered(None, size(px(260.), px(110.)), cx);
             bounds.origin.y += if role == "a" { px(-155.) } else { px(155.) };
@@ -91,6 +94,10 @@ fn child() {
                         "status" => println!("status {} {} {}", desktop.visible(), desktop.key(), match panel.read(cx).query().as_str() {
                             "" => "empty", "v" => "first", "vi" => "continued", "i" => "replaced", _ => "other",
                         }),
+                        "settings" if resident => {
+                            let panel=panel.read(cx);
+                            println!("settings {:?} {:?} {} {}",cx.theme().mode,panel.display(),panel.shortcut_registered(),panel.config_error().map_or(0,|e|e.line));
+                        }
                         "geometry" if resident => {
                             native::check_size(window, if panel.read(cx).query().is_empty() {72} else {424});
                             let area = desktop.work_area(zackig_core::Display::Primary, None);
@@ -175,6 +182,21 @@ impl Probe {
             thread::sleep(Duration::from_millis(25));
         }
     }
+    fn settings(&mut self, expected: &str) {
+        let start = Instant::now();
+        loop {
+            self.send("settings");
+            let reply = self.reply();
+            if reply == format!("settings {expected}") {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(8),
+                "Expected {expected}, received {reply}"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
     fn check_size(&mut self) {
         self.send("geometry");
         let reply = self.reply();
@@ -240,7 +262,14 @@ fn exercise() {
     native::preflight();
     let profile = tempfile::tempdir().unwrap();
     let dir = profile.path();
+    let replace = |key, theme, display| {
+        let tmp = dir.join("replacement.toml");
+        std::fs::write(&tmp,format!("[general]\nhotkey='Ctrl+Alt+Shift+{key}'\n[appearance]\ntheme='{theme}'\n[window]\ndisplay='{display}'")).unwrap();
+        std::fs::rename(tmp, dir.join("config.toml")).unwrap();
+    };
+    replace("J", "light", "primary");
     let mut panel = Probe::ready("resident", dir);
+    panel.settings("Light Primary true 0");
     Probe::spawn("resident", dir).quit(2);
     let pid = panel.child.id();
     let mut b = Probe::ready("b", dir);
@@ -300,13 +329,37 @@ fn exercise() {
     panel.expect("status true true first");
     native::key(pid, Escape);
     panel.expect(HIDDEN);
-    panel.quit(0);
+    println!("Checking atomic rename, occupied hotkey and live correction");
     let manager = GlobalHotKeyManager::new().unwrap();
+    let alternate = HotKey::new(Some(chord().mods), Code::KeyK);
+    manager.register(alternate).unwrap();
+    replace("K", "dark", "cursor");
+    panel.settings("Light Primary true 2");
+    b.toggle();
+    panel.expect(FRONT);
+    native::key(pid, Escape);
+    panel.expect(HIDDEN);
+    manager.unregister(alternate).unwrap();
+    replace("K", "dark", "cursor");
+    panel.settings("Dark Cursor true 0");
+    manager.register(chord()).unwrap();
+    manager.unregister(chord()).unwrap();
+    replace("J", "dark", "focused");
+    panel.settings("Dark Focused true 0");
+    manager.register(alternate).unwrap();
+    manager.unregister(alternate).unwrap();
+    b.toggle();
+    panel.expect(FRONT);
+    panel.check_size();
+    native::key(pid, Escape);
+    panel.expect(HIDDEN);
+    panel.quit(0);
     manager.register(chord()).unwrap();
     #[cfg(windows)]
     let mut conflict = {
         b.expect(FRONT);
         let mut probe = Probe::spawn("conflict", dir);
+        assert_eq!(probe.reply(), "waiting");
         b.grant(probe.child.id());
         probe.send("start");
         assert_eq!(probe.reply(), "ready");
@@ -325,12 +378,19 @@ fn exercise() {
     conflict.expect(FRONT);
     #[cfg(windows)]
     conflict.expect_manual_recovery(&mut b);
+    replace("K", "light", "cursor");
+    conflict.settings("Light Cursor true 0");
     conflict.quit(0);
+    manager.register(alternate).unwrap();
+    manager.unregister(alternate).unwrap();
+    #[cfg(windows)]
+    replace("J", "dark", "focused");
     #[cfg(windows)]
     {
         println!("Checking ungranted cold conflict");
         b.expect(FRONT);
         let mut ungranted = Probe::spawn("conflict", dir);
+        assert_eq!(ungranted.reply(), "waiting");
         ungranted.send("start");
         assert_eq!(ungranted.reply(), "ready");
         ungranted.expect_manual_recovery(&mut b);

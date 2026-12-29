@@ -1,4 +1,4 @@
-use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+#![cfg_attr(windows, windows_subsystem = "windows")]
 use gpui_kit::QuitMode;
 use zackig_platform::Instance;
 
@@ -10,13 +10,13 @@ fn main() -> std::io::Result<()> {
         eprintln!("Zackig is already running.");
         return Ok(());
     };
+    let config = zackig::ConfigFile::user()?;
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx| {
             gpui_kit::init(cx);
-            let shortcut = HotKey::new(Some(Modifiers::ALT), Code::Space);
-            let task = zackig::start(cx, instance, shortcut);
+            let task = zackig::start(cx, instance, config);
             cx.spawn(async move |cx| {
                 if let Err(error) = task.await {
                     eprintln!("Cannot open Zackig: {error}");

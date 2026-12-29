@@ -125,6 +125,11 @@ impl Render for Panel {
                             }
                         }
                         "escape" => panel.dispatch(zackig_core::Event::Escape, window, cx),
+                        "," if (cfg!(target_os = "macos") && mods.platform)
+                            || (cfg!(windows) && mods.control) =>
+                        {
+                            panel.open_config(cx)
+                        }
                         "q" if (cfg!(target_os = "macos") && mods.platform)
                             || (cfg!(windows) && mods.control) =>
                         {
@@ -150,16 +155,13 @@ impl Render for Panel {
                     .flex()
                     .flex_col()
                     .justify_center()
-                    .when(
-                        self.lifecycle.is_some() && !self.shortcut_registered(),
-                        |view| {
-                            view.child(
-                                div()
-                                    .text_sm()
-                                    .child("Shortcut unavailable. Launch Zackig again to reopen."),
-                            )
-                        },
-                    )
+                    .when_some(self.config_error(), |view, error| {
+                        let shortcut = if cfg!(windows) { "Ctrl+," } else { "Cmd+," };
+                        view.child(div().text_sm().child(format!(
+                            "{}:{} {}  Open Config ({shortcut})",
+                            error.line, error.column, error.message
+                        )))
+                    })
                     .child(Input::new(&self.input)),
             )
             .when(!self.rows.is_empty(), |view| {

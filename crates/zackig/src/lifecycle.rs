@@ -1,5 +1,9 @@
-use crate::Panel;
-use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
+use crate::{
+    ConfigFile, Panel, Runtime,
+    config_file::{NativeSettings, native_key},
+};
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use gpui_kit::component::ThemeMode;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Bounds, Context, Entity, Subscription, Task, Window,
     WindowBounds, WindowOptions, px, size,
@@ -8,13 +12,14 @@ use std::{
     io,
     time::{Duration, Instant},
 };
+use zackig_core::{Appearance, Config, Diagnostic};
 use zackig_core::{Effect, Event, Failure};
 use zackig_platform::{Desktop, Instance, NativeDesktop};
 
 pub fn start(
     cx: &mut App,
     instance: Instance,
-    shortcut: HotKey,
+    file: ConfigFile,
 ) -> Task<gpui_kit::Result<(AnyWindowHandle, Entity<Panel>)>> {
     #[cfg(target_os = "macos")]
     cx.set_activation_policy(gpui_kit::ActivationPolicy::Accessory);
@@ -34,36 +39,44 @@ pub fn start(
     gpui_kit::open_window(options, cx, move |window, cx| {
         cx.new(|cx| {
             let mut panel = Panel::new(window, cx);
-            panel.install(instance, shortcut, window, cx);
+            panel.install(instance, file, window, cx);
             panel
         })
     })
 }
 
-struct Binding(GlobalHotKeyManager, HotKey);
-
-impl Binding {
-    fn register(
-        key: HotKey,
-        tx: async_channel::Sender<HotKeyState>,
-    ) -> global_hotkey::Result<Self> {
-        let manager = GlobalHotKeyManager::new()?;
-        manager.register(key)?;
-        GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
-            if event.id == key.id() {
-                let _ = tx.try_send(event.state);
+fn tray(tx: async_channel::Sender<String>) -> gpui_kit::Result<tray_icon::TrayIcon> {
+    use tray_icon::{
+        Icon, TrayIconBuilder,
+        menu::{Menu, MenuEvent, MenuItem},
+    };
+    let menu = Menu::with_items(&[
+        &MenuItem::with_id("config", "Open Config", true, None),
+        &MenuItem::with_id("quit", "Quit Zackig", true, None),
+    ])?;
+    MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event| {
+        let _ = tx.try_send(event.id.0);
+    })));
+    // A compact Z. macOS recolors the alpha mask for the menu bar.
+    let mut pixels = vec![0; 16 * 16 * 4];
+    for y in 2..14 {
+        for x in 2..14 {
+            if !(4..12).contains(&y) || (14..=16).contains(&(x + y)) {
+                let i = 4 * (16 * y + x);
+                pixels[i..i + 4].copy_from_slice(&[50, 145, 250, 255]);
             }
-        }));
-        Ok(Self(manager, key))
-    }
-}
-
-impl Drop for Binding {
-    fn drop(&mut self) {
-        if let Err(e) = self.0.unregister(self.1) {
-            eprintln!("Cannot unregister shortcut: {e}");
         }
     }
+    let icon = Icon::from_rgba(pixels, 16, 16)?;
+    let builder = TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_tooltip("Zackig")
+        .with_menu_on_left_click(true);
+    #[cfg(target_os = "macos")]
+    let builder = builder.with_icon_templated(icon);
+    #[cfg(windows)]
+    let builder = builder.with_icon(icon);
+    Ok(builder.build()?)
 }
 
 pub(crate) struct Lifecycle {
@@ -71,34 +84,126 @@ pub(crate) struct Lifecycle {
     start: Instant,
     desktop: NativeDesktop,
     area: Option<zackig_core::WorkArea>,
-    binding: Option<Binding>,
+    runtime: Runtime<NativeSettings>,
+    config_path: std::path::PathBuf,
+    diagnostic: Option<Diagnostic>,
+    _instance: Option<Instance>,
+    _tray: Option<tray_icon::TrayIcon>,
+    _watch: Option<notify::RecommendedWatcher>,
     activation: Option<Subscription>,
 }
 
 impl Panel {
     pub fn shortcut_registered(&self) -> bool {
-        self.lifecycle.as_ref().is_some_and(|l| l.binding.is_some())
+        self.lifecycle
+            .as_ref()
+            .is_some_and(|l| l.runtime.binding().is_some())
+    }
+
+    pub fn config_error(&self) -> Option<&Diagnostic> {
+        self.lifecycle.as_ref()?.diagnostic.as_ref()
+    }
+
+    pub fn display(&self) -> zackig_core::Display {
+        self.display
+    }
+
+    pub(crate) fn open_config(&self, cx: &mut Context<Self>) {
+        let Some(life) = &self.lifecycle else { return };
+        let path = life.config_path.clone();
+        cx.background_executor()
+            .spawn(async move {
+                if zackig_platform::open_config(&path).is_err() {
+                    eprintln!("Cannot open config.toml.");
+                }
+            })
+            .detach();
+    }
+
+    fn reload(
+        &mut self,
+        next: Result<Config, Diagnostic>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(life) = &mut self.lifecycle else {
+            return;
+        };
+        let binding = life.runtime.binding();
+        match next.and_then(|config| life.runtime.reload(config)) {
+            Ok(()) => {
+                life.diagnostic = None;
+                if binding != life.runtime.binding() {
+                    self.session.apply(Event::Released, life.start.elapsed());
+                }
+                let config = life.runtime.config();
+                let theme = match config.theme {
+                    Appearance::System => None,
+                    Appearance::Light => Some(ThemeMode::Light),
+                    Appearance::Dark => Some(ThemeMode::Dark),
+                };
+                let deadline = self.session.configure(
+                    Duration::from_secs(config.restore_timeout_seconds.into()),
+                    config.history_size,
+                );
+                let display = config.display;
+                self.configure_panel(display, theme, window, cx);
+                if let Some((id, at)) = deadline {
+                    self.expire_at(id, at, window, cx);
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "config.toml {}:{} {}",
+                    error.line, error.column, error.message
+                );
+                life.diagnostic = Some(error);
+            }
+        }
+        cx.notify();
     }
 
     fn install(
         &mut self,
         instance: Instance,
-        key: HotKey,
+        file: ConfigFile,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let (tx, rx) = async_channel::unbounded();
-        let binding = Binding::register(key, tx)
-            .map_err(|e| eprintln!("Shortcut unavailable: {e}"))
+        GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
+            let _ = tx.try_send(event);
+        }));
+        let (menu_tx, menu_rx) = async_channel::unbounded();
+        let tray = tray(menu_tx)
+            .map_err(|_| eprintln!("Cannot create Zackig menu."))
             .ok();
+        let (watch, changes) = match file.watch() {
+            Ok((watch, events)) => (Some(watch), Some(events)),
+            Err(_) => {
+                eprintln!("Cannot watch config.toml. Restart Zackig after editing.");
+                (None, None)
+            }
+        };
+        let mut runtime = Runtime::new(NativeSettings {
+            manager: GlobalHotKeyManager::new().ok(),
+            manage_login: file.manage_login,
+        });
+        runtime.initial_login(file.manage_login && zackig_platform::owns_login());
         self.lifecycle = Some(Lifecycle {
             expiry: None,
             start: Instant::now(),
             desktop: NativeDesktop::new(window).expect("Expected a native GPUI window"),
-            binding,
+            runtime,
+            config_path: file.path().into(),
+            diagnostic: None,
+            _instance: None,
+            _tray: tray,
+            _watch: watch,
             area: None,
             activation: None,
         });
+        self.reload(file.read(), window, cx);
         cx.on_app_quit(|panel, _| {
             panel.lifecycle.take();
             panel.session.apply(Event::Quit, Duration::ZERO);
@@ -106,21 +211,20 @@ impl Panel {
         })
         .detach();
 
-        if self.shortcut_registered() {
+        if let Some(changes) = changes {
             cx.spawn_in(window, async move |panel, cx| {
-                let _guard = instance;
-                while let Ok(state) = rx.recv().await {
+                while changes.recv().await.is_ok() {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(120))
+                        .await;
+                    let _ = changes.try_recv();
+                    let file = file.clone();
+                    let next = cx
+                        .background_executor()
+                        .spawn(async move { file.read() })
+                        .await;
                     if panel
-                        .update_in(cx, |panel, window, cx| {
-                            let Some(life) = &panel.lifecycle else { return };
-                            let event = match state {
-                                HotKeyState::Pressed => {
-                                    Event::Pressed(life.capture(&panel.session))
-                                }
-                                HotKeyState::Released => Event::Released,
-                            };
-                            panel.dispatch(event, window, cx);
-                        })
+                        .update_in(cx, |panel, window, cx| panel.reload(next, window, cx))
                         .is_err()
                     {
                         break;
@@ -128,6 +232,50 @@ impl Panel {
                 }
             })
             .detach();
+        }
+        cx.spawn_in(window, async move |panel, cx| {
+            while let Ok(cmd) = menu_rx.recv().await {
+                if panel
+                    .update_in(cx, |panel, _, cx| match cmd.as_str() {
+                        "config" => panel.open_config(cx),
+                        "quit" => cx.quit(),
+                        _ => (),
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn_in(window, async move |panel, cx| {
+            while let Ok(key) = rx.recv().await {
+                if panel
+                    .update_in(cx, |panel, window, cx| {
+                        let Some(life) = &panel.lifecycle else { return };
+                        if life
+                            .runtime
+                            .binding()
+                            .is_none_or(|k| native_key(k).id() != key.id)
+                        {
+                            return;
+                        }
+                        let event = match key.state {
+                            HotKeyState::Pressed => Event::Pressed(life.capture(&panel.session)),
+                            HotKeyState::Released => Event::Released,
+                        };
+                        panel.dispatch(event, window, cx);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        if self.shortcut_registered() {
+            self.lifecycle.as_mut().unwrap()._instance = Some(instance);
         } else {
             self.dispatch(Event::Failed(Failure::Shortcut), window, cx);
             // A second launch requests a manual open. Watch the lock only
@@ -152,20 +300,48 @@ impl Panel {
                             break;
                         }
                     };
-                    watcher = guard;
-                    if requested
-                        && panel
-                            .update_in(cx, |panel, window, cx| {
-                                panel.manual_open(window, cx);
-                            })
-                            .is_err()
-                    {
+                    let Ok(Some(guard)) = panel.update_in(cx, |panel, window, cx| {
+                        if panel.shortcut_registered() {
+                            panel.lifecycle.as_mut().unwrap()._instance = Some(guard);
+                            return None;
+                        }
+                        if requested {
+                            panel.manual_open(window, cx);
+                        }
+                        Some(guard)
+                    }) else {
                         break;
-                    }
+                    };
+                    watcher = guard;
                 }
             })
             .detach();
             cx.defer_in(window, |panel, window, cx| panel.manual_open(window, cx));
+        }
+    }
+
+    fn expire_at(
+        &mut self,
+        id: zackig_core::Activation,
+        at: Duration,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(life) = &mut self.lifecycle else {
+            return;
+        };
+        let start = life.start;
+        if start.elapsed() >= at {
+            self.dispatch(Event::Expire(id), window, cx);
+        } else {
+            life.expiry = Some(cx.spawn_in(window, async move |panel, cx| {
+                while let Some(delay) = at.checked_sub(start.elapsed()) {
+                    cx.background_executor().timer(delay).await;
+                }
+                let _ = panel.update_in(cx, |panel, window, cx| {
+                    panel.dispatch(Event::Expire(id), window, cx);
+                });
+            }));
         }
     }
 
@@ -207,19 +383,7 @@ impl Panel {
                     Ok(())
                 }
                 Effect::ExpireAt(id, at) => {
-                    let start = life.start;
-                    if start.elapsed() >= at {
-                        self.dispatch(Event::Expire(id), window, cx);
-                    } else {
-                        life.expiry = Some(cx.spawn_in(window, async move |panel, cx| {
-                            while let Some(delay) = at.checked_sub(start.elapsed()) {
-                                cx.background_executor().timer(delay).await;
-                            }
-                            let _ = panel.update_in(cx, |panel, window, cx| {
-                                panel.dispatch(Event::Expire(id), window, cx);
-                            });
-                        }));
-                    }
+                    self.expire_at(id, at, window, cx);
                     Ok(())
                 }
                 Effect::Show(id) => {

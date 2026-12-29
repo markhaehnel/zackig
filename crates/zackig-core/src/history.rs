@@ -23,6 +23,14 @@ impl History {
         }
     }
 
+    pub(crate) fn resize(&mut self, capacity: usize) {
+        self.capacity = capacity.min(Self::MAX_SIZE);
+        self.entries.truncate(self.capacity);
+        if self.cursor.is_some_and(|index| index >= self.entries.len()) {
+            self.exit();
+        }
+    }
+
     pub fn record(&mut self, query: String) {
         self.exit();
         if self.capacity == 0 || query.is_empty() {
