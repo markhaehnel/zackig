@@ -6,10 +6,32 @@ use zackig_calc::{Code, RateTable};
 const URL: &str = "https://api.frankfurter.dev/v2/rates?base=EUR";
 const MAX_BYTES: usize = 64 * 1024;
 
-#[derive(Debug)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum FeedError {
+    Runtime,
+    Client,
+    Timeout,
+    Connect,
+    Status(u16),
     Network,
+    Body,
+    TooLarge,
     Invalid,
+}
+
+// Never retain or print an HTTP error's URL, headers, body or source chain.
+fn classify(error: reqwest::Error) -> FeedError {
+    if error.is_timeout() {
+        FeedError::Timeout
+    } else if error.is_connect() {
+        FeedError::Connect
+    } else if error.is_builder() {
+        FeedError::Client
+    } else if error.is_body() || error.is_decode() {
+        FeedError::Body
+    } else {
+        FeedError::Network
+    }
 }
 
 pub trait RateSource {
@@ -30,19 +52,15 @@ impl Transport for Https {
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .build()
-            .map_err(|_| FeedError::Network)?;
-        let mut response = client
-            .get(url)
-            .send()
-            .await
-            .map_err(|_| FeedError::Network)?;
+            .map_err(classify)?;
+        let mut response = client.get(url).send().await.map_err(classify)?;
         if response.status() != reqwest::StatusCode::OK {
-            return Err(FeedError::Network);
+            return Err(FeedError::Status(response.status().as_u16()));
         }
         let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| FeedError::Network)? {
+        while let Some(chunk) = response.chunk().await.map_err(classify)? {
             if chunk.len() > MAX_BYTES - body.len() {
-                return Err(FeedError::Invalid);
+                return Err(FeedError::TooLarge);
             }
             body.extend_from_slice(&chunk);
         }
@@ -98,6 +116,6 @@ pub async fn fetch_once(source: impl RateSource + Send + 'static) -> Result<Rate
             }));
             runtime.shutdown_background();
         })
-        .map_err(|_| FeedError::Network)?;
-    receiver.recv().await.map_err(|_| FeedError::Network)?
+        .map_err(|_| FeedError::Runtime)?;
+    receiver.recv().await.map_err(|_| FeedError::Runtime)?
 }

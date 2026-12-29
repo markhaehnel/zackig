@@ -19,7 +19,9 @@ The request needs no key and contains no query text, calculation, amount or sele
 
 ## Timing
 
-On enable, Zackig loads the cache and refreshes in the background if missing or at least 24 hours since the last success. While enabled it checks once a minute. Failed attempts leave the previous table available and retry after 15 minutes, doubling up to 24 hours. Without a usable rate the conversion is unavailable.
+On enable, Zackig loads the cache and refreshes in the background if missing or at least 24 hours since the last success. While enabled it checks once a minute. Failed fetches leave the previous table available and retry after 15 minutes, doubling up to 24 hours. Without a usable rate the conversion is unavailable.
+
+If a cache write fails, Zackig retries it once after one second without contacting the provider. A second failure emits a diagnostic and leaves the new rates in memory. Restarting then uses the last successfully saved snapshot, if any.
 
 Each row carries its own observation date. Results show the date or range of dates used and elapsed hours from the earliest day's midnight UTC. After 72 hours the result is marked stale, including through weekends and holidays. Fetching the same data again leaves its age unchanged.
 

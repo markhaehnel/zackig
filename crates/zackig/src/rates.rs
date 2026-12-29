@@ -41,6 +41,19 @@ impl RateCache {
         .flatten()
     }
 
+    async fn save_with_retry(
+        &self,
+        table: &RateTable,
+        saved: i64,
+        delay: impl AsyncFnOnce(),
+    ) -> Result<(), StoreError> {
+        if self.save(table, saved).is_err() {
+            delay().await;
+            self.save(table, saved)?;
+        }
+        Ok(())
+    }
+
     /// Replace the complete file so a later valid refresh also repairs a
     /// corrupt database without ever opening the old file for writing.
     pub fn save(&self, rates: &RateTable, saved: i64) -> Result<(), StoreError> {
@@ -222,11 +235,17 @@ impl Panel {
                             Some(table)
                         });
                         if let (Ok(Some(table)), Some(writer)) = (accepted, cache.clone()) {
-                            cx.background_executor()
+                            let executor = cx.background_executor().clone();
+                            let saved = cx.background_executor()
                                 .spawn(async move {
-                                    let _ = writer.save(&table, now.as_second());
+                                    writer.save_with_retry(&table, now.as_second(), async || {
+                                        executor.timer(Duration::from_secs(1)).await;
+                                    }).await
                                 })
                                 .await;
+                            if saved.is_err() {
+                                eprintln!("Cannot save exchange rates. Updated rates are available in memory only.");
+                            }
                         }
                     }
                     Ok(RefreshAction::Idle) => {}
@@ -253,4 +272,36 @@ fn late_cache_load_cannot_overwrite_new_generation() {
     assert!(rates.loaded(3, now, Some((Arc::new(data), now.as_second()))));
     assert!(!rates.loaded(1, now, None));
     assert!(rates.table.is_some());
+}
+
+#[test]
+fn retry_transient_write_without_another_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("blocked");
+    fs::write(&root, b"temporary obstacle").unwrap();
+    let cache = RateCache::new(&root);
+    let table = RateTable::new("EUR", &[("USD", "1", "2020-01-01")]).unwrap();
+    let now = Timestamp::now();
+    let mut refresh = Refresh::default();
+    let RefreshAction::Fetch(id) = refresh.tick(now, true) else {
+        panic!()
+    };
+    let accepted = refresh.complete(id, now, Ok(table)).unwrap();
+    assert!(
+        futures_lite::future::block_on(cache.save_with_retry(
+            &accepted,
+            now.as_second(),
+            async || {}
+        ))
+        .is_err()
+    );
+    assert_eq!(accepted.rows().count(), 1);
+    assert_eq!(refresh.tick(now, true), RefreshAction::Idle);
+    futures_lite::future::block_on(cache.save_with_retry(&accepted, now.as_second(), async || {
+        fs::remove_file(&root).unwrap()
+    }))
+    .unwrap();
+    let (cached, saved) = cache.load().unwrap();
+    assert_eq!(saved, now.as_second());
+    assert!(cached.rows().eq(accepted.rows()));
 }

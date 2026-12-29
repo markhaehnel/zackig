@@ -183,3 +183,23 @@ fn dropping_fetch_cancels_pending_transport() {
     drop(request);
     assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), "dropped");
 }
+
+#[test]
+fn transport_diagnostics_preserve_only_error_categories() {
+    struct Failing(FeedError);
+    impl Transport for Failing {
+        async fn get(&self, _: &str) -> Result<Vec<u8>, FeedError> {
+            Err(self.0)
+        }
+    }
+    for failure in [
+        FeedError::Timeout,
+        FeedError::Connect,
+        FeedError::Status(429),
+        FeedError::Body,
+    ] {
+        let reply =
+            futures_lite::future::block_on(zackig::fetch_once(Frankfurter(Failing(failure))));
+        assert_eq!(reply.unwrap_err(), failure);
+    }
+}
