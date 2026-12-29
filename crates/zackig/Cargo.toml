@@ -25,11 +25,13 @@ jiff = "0.2"
 futures-lite = "2"
 
 [dev-dependencies]
+sha2 = "0.11"
 toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 raw-window-handle = "0.6"
 gpui = { version = "=0.3.0", features = ["test-support"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
+libc = "0.2"
 core-graphics = { version = "0.24", features = ["elcapitan"] }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSWindow", "NSApplication", "NSWorkspace", "NSRunningApplication"] }
@@ -37,7 +39,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["NSG
 
 [target.'cfg(windows)'.dev-dependencies]
 windows = { version = "0.62", features = ["Win32_UI_Shell", "Win32_System_Com"] }
-windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
+windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
 
 [[test]]
 name = "focus"
@@ -49,4 +51,12 @@ harness = false
 
 [[test]]
 name = "desktop"
+harness = false
+
+[[test]]
+name = "metrics"
+path = "tests/support/metrics.rs"
+
+[[test]]
+name = "performance"
 harness = false

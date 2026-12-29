@@ -1,0 +1,37 @@
+# Zackig
+
+A private keyboard launcher and calculator for macOS and Windows. Build on the desktop you want to use, with stable Rust (edition 2024) and the native development tools. The tested setups use Xcode on macOS and MSVC with the Windows SDK on Windows.
+
+```sh
+cargo test --workspace --locked
+cargo build --workspace --release --locked
+cargo run --release --locked -p zackig
+```
+
+You can also run `target/release/zackig` or `target\release\zackig.exe` directly. Keep the executable in a stable location if enabling launch at login. Start one instance per session. Choose **Quit Zackig** from the menu bar or tray to exit. Escape only dismisses the window.
+
+## Daily use
+
+Press Option + Space or Alt + Space. Type an app name, use the arrows to select and press Enter to launch or focus. Shift + Enter requests another instance when supported. Command/Control + Enter reveals an available target. Up in an empty field recalls completed queries. Escape keeps the draft selected on reopening for 30 seconds by default.
+
+Try `1 / 3`, press Tab and append ` * 3` to continue with full precision. Enter copies the plain value and Shift + Enter copies the formatted result. Copy and Tab update `ans`. Calculation history and drafts stay in memory until quit.
+
+## Settings and recovery
+
+Open [config.toml](crates/zackig/assets/config.toml) via the menu or Command/Control + comma. The first run creates a personal copy. Edit the existing tables and save. Platform tables override matching shared keys. If the shortcut is taken, choose a free chord such as `hotkey = "Ctrl+Alt+Shift+J"` in `[general]`. Invalid reloads retain the last working settings. Correct the indicated line and save again. To recover defaults, quit, rename the config as a backup and restart.
+
+| Data | macOS | Windows |
+| --- | --- | --- |
+| Settings | `~/Library/Application Support/Zackig/config.toml` | `%APPDATA%\Zackig\config.toml` |
+| Learned app associations and usage | `~/Library/Application Support/Zackig/learning.redb` | `%LOCALAPPDATA%\Zackig\learning.redb` |
+| Rebuildable app metadata, icons and rates | `~/Library/Caches/Zackig/Cache/` | `%LOCALAPPDATA%\Zackig\Cache\` |
+
+Quit before moving data. Preserve damaged learning data for recovery. A fresh database starts with no learned rankings. Removing `rates.redb` loses offline conversion until the next successful refresh.
+
+## Opt-ins and limits
+
+Launch at login, precise macOS window control and currency conversion default to off. Ordinary macOS activation targets the application. Precise control needs Accessibility access. Minimized windows, additional instances, reveal actions and foreground activation depend on the target and OS. On Windows, click the panel if the OS denies foreground activation.
+
+To enable currency, set `enabled = true` under `[currency]`. The only rate request is a background fetch of the [Frankfurter EUR table](https://api.frankfurter.dev/v2/rates?base=EUR). Conversion runs locally. No amounts or searches are sent. Expect daily refreshes, dated results and a stale warning after 72 hours. The last valid table works offline. Without a table, rates are unavailable. Disabling currency stops refresh and conversion. See [Frankfurter](https://frankfurter.dev/) for source details and terms.
+
+See [desktop acceptance](docs/validation/desktop.md) for manual checks and [performance](docs/validation/performance.md) for repeatable release probes. Automated checks leave physical input, native IME and mixed-display behavior to attended verification.

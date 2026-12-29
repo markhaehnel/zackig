@@ -21,10 +21,16 @@ use zackig_core::{ActionError, Row};
 use zackig_platform::{Desktop, Instance, NativeDesktop};
 
 #[derive(Clone, Copy)]
+#[allow(dead_code)] // Individual harnesses use different subsets.
 pub enum Key {
     Escape,
     V,
     I,
+    S,
+    U,
+    A,
+    L,
+    Backspace,
     Right,
     Tab,
     Enter,
@@ -109,10 +115,38 @@ fn child() {
                 assert_eq!(panel.read(cx).shortcut_registered(), role == "resident", "Unexpected test shortcut registration");
                 println!("ready");
             }).unwrap());
+            let mut observer = None;
             while let Ok(cmd) = rx.recv().await {
                 cx.update(|cx| handle.update(cx, |_, window, cx| {
                     let desktop = NativeDesktop::new(window).unwrap();
                     match cmd.as_str() {
+                        "monitor" if resident => {
+                            use gpui_kit::component::input::InputEditsEvent;
+                            let editor = panel.read(cx).editor();
+                            let panel = panel.clone();
+                            let mut step = 0;
+                            observer = Some(cx.subscribe(&editor, move |editor, _: &InputEditsEvent, cx| {
+                                let n = match step { 0 => 1, 1 => 0, _ => 6 - (((step - 2) % 12 + 1) as usize).abs_diff(6) };
+                                step += 1;
+                                let expected = &"visual"[..n];
+                                assert!(editor.read(cx).value().as_ref() == expected && panel.read(cx).query() == expected, "Unexpected editor transition");
+                                println!("edit {step}");
+                            }));
+                            // The pinned macOS GPUI backend uses Metal and exposes no GpuSpecs.
+                            #[cfg(target_os = "macos")]
+                            println!("Metal");
+                            #[cfg(windows)]
+                            {
+                                let gpu = window.gpu_specs().expect("missing adapter");
+                                assert!(!gpu.is_software_emulated);
+                                println!("D3D11 {}",gpu.device_name);
+                            }
+                        }
+                        "stop" if resident => {
+                            assert!(observer.take().is_some());
+                            println!("stopped");
+                        }
+                        "resources" if resident => native::resources(),
                         "frame" if resident => {
                             assert!(desktop.key());
                             // A callback runs before drawing. Wait through a full
@@ -706,6 +740,25 @@ pub mod native {
     use objc2_app_kit::{NSView, NSWindow, NSWorkspace};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+    pub fn resources() {
+        // SAFETY: the kernel fills the matching v2 layout and RUSAGE_SELF record.
+        unsafe {
+            let mut info: libc::rusage_info_v2 = std::mem::zeroed();
+            let mut usage: libc::rusage = std::mem::zeroed();
+            assert_eq!(
+                libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V2, (&raw mut info).cast()),
+                0
+            );
+            assert_eq!(libc::getrusage(libc::RUSAGE_SELF, &mut usage), 0);
+            let seconds = |v: libc::timeval| v.tv_sec as f64 + v.tv_usec as f64 / 1e6;
+            println!(
+                "{} {}",
+                seconds(usage.ru_utime) + seconds(usage.ru_stime),
+                info.ri_phys_footprint
+            );
+        }
+    }
+
     pub fn preflight() {
         #[link(name = "CoreGraphics", kind = "framework")]
         unsafe extern "C" {
@@ -751,6 +804,11 @@ pub mod native {
                     super::Escape => 53,
                     super::V => 9,
                     super::I => 34,
+                    super::Backspace => 51,
+                    super::L => 37,
+                    super::A => 0,
+                    super::U => 32,
+                    super::S => 1,
                     super::Right => 124,
                     super::Tab => 48,
                     super::Enter => 36,
@@ -843,6 +901,35 @@ pub mod native {
         }
         pid
     }
+    pub fn resources() {
+        use windows_sys::Win32::{
+            Foundation::FILETIME,
+            System::{ProcessStatus::*, Threading::*},
+        };
+        // SAFETY: query this process with buffers matching the supplied sizes.
+        unsafe {
+            let process = GetCurrentProcess();
+            let mut usage = PROCESS_MEMORY_COUNTERS_EX::default();
+            let size = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+            assert_ne!(
+                GetProcessMemoryInfo(process, (&raw mut usage).cast(), size),
+                0
+            );
+            let [mut start, mut end, mut kernel, mut user] = [FILETIME::default(); 4];
+            assert_ne!(
+                GetProcessTimes(process, &mut start, &mut end, &mut kernel, &mut user),
+                0
+            );
+            let ticks = |v: FILETIME| ((v.dwHighDateTime as u64) << 32) | v.dwLowDateTime as u64;
+            println!(
+                "{} {} {}",
+                (ticks(kernel) + ticks(user)) as f64 / 1e7,
+                usage.PrivateUsage,
+                usage.WorkingSetSize
+            );
+        }
+    }
+
     fn foreground(pid: u32) -> HWND {
         // SAFETY: only query the foreground handle and verify its process.
         unsafe {
@@ -900,6 +987,11 @@ pub mod native {
             super::Escape => VK_ESCAPE,
             super::V => VK_V,
             super::I => VK_I,
+            super::Backspace => VK_BACK,
+            super::L => VK_L,
+            super::A => VK_A,
+            super::U => VK_U,
+            super::S => VK_S,
             super::Right => VK_RIGHT,
             super::Tab => VK_TAB,
             super::Enter => VK_RETURN,
