@@ -46,3 +46,9 @@ Apple M1 Pro, macOS 27.3.1 (26C91), Rust 1.101.0, GPUI Metal. Cargo.lock SHA-256
 | Hidden footprint, MiB | 3 | 26.876 | 27.345 |
 
 For comparison with the GPUI Kit spike's arithmetic means, typing CPU averaged 5.00% (spike 3.98%), visible idle 0.510% (0.613%), hidden idle 0.157% (0.103%) and hidden footprint 26.96 MiB (30.45 MiB). Each edit now passes through the session, query routing and a validation callback with IPC. These add work to the widget benchmark. The short samples cannot isolate the cost of each component.
+
+## Windows rapid reopening investigation
+
+Three unmodified attempts on `d0caeb1` exited 101 with a focus timeout. Each failed process had completed 120 paced edits. The failures were in trial 1 after 14 measured shows, trial 2 after one show and trial 1 after six shows. A separate diagnostic with a 50 ms pause passed and is excluded.
+
+A Windows event trace showed a new shortcut press suppressed by the session's repeat guard. The previous release arrived 1.48 ms later. The pinned global-hotkey 0.11.0 registers with MOD_NOREPEAT and polls for key release every 10 ms. Two distinct Windows presses can therefore arrive before the first release notification. The Windows integration now clears the session latch on each OS-filtered press. The macOS path retains release-based suppression. The probe cadence and focus checks are unchanged.

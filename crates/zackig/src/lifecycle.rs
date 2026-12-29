@@ -458,7 +458,12 @@ impl Panel {
             Event::Pressed(target) | Event::Open(target) => target,
             _ => None,
         };
-        let effects = self.session.apply(event, life.start.elapsed());
+        let effects = apply_session(
+            &mut self.session,
+            event,
+            life.start.elapsed(),
+            cfg!(windows),
+        );
         if effects
             .iter()
             .any(|e| matches!(e, Effect::Show(_) | Effect::Hide))
@@ -557,6 +562,21 @@ impl Lifecycle {
     }
 }
 
+fn apply_session(
+    session: &mut zackig_core::Session,
+    event: Event,
+    now: Duration,
+    native_no_repeat: bool,
+) -> Vec<Effect> {
+    // HotKey::new registers MOD_NOREPEAT on Windows. Each WM_HOTKEY
+    // starts a distinct press, even if global-hotkey's release poll for
+    // the previous press has not fired. macOS still needs the session latch.
+    if native_no_repeat && matches!(event, Event::Pressed(_)) {
+        session.apply(Event::Released, now);
+    }
+    session.apply(event, now)
+}
+
 fn poll_manual_open(
     mut guard: Instance,
     poll: impl FnOnce(&mut Instance) -> io::Result<bool>,
@@ -577,6 +597,31 @@ fn finish_hide(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_press_before_delayed_release() {
+        assert!(!native_key(zackig_core::Config::default().hotkey).repeat);
+        for native_no_repeat in [false, true] {
+            let mut session = zackig_core::Session::default();
+            let press = Event::Pressed(None);
+            let mut apply =
+                |event| apply_session(&mut session, event, Duration::ZERO, native_no_repeat);
+            assert!(matches!(apply(press).as_slice(), [Effect::Show(_)]));
+            apply(Event::Escape);
+            let reopen = apply(press);
+            assert_eq!(
+                matches!(reopen.as_slice(), [Effect::Show(_)]),
+                native_no_repeat
+            );
+            assert!(apply(Event::Released).is_empty());
+            if !native_no_repeat {
+                assert!(matches!(apply(press).as_slice(), [Effect::Show(_)]));
+                assert!(apply(press).is_empty());
+            } else {
+                assert!(apply(press).contains(&Effect::Hide));
+            }
+        }
+    }
 
     #[test]
     fn failed_poll_reports_error_and_releases_instance() {
