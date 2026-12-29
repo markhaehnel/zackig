@@ -93,7 +93,7 @@ pub(crate) fn local(path: &Path) -> bool {
     true
 }
 
-pub fn scan(paths: &[PathBuf], installed: bool) -> Result<Registrations, ScanError> {
+pub fn scan(paths: &mut crate::PortableRoots, installed: bool) -> Result<Registrations, ScanError> {
     let _com = Apartment::enter()?;
     let mut apps = Registrations::default();
     if installed {
@@ -109,12 +109,7 @@ pub fn scan(paths: &[PathBuf], installed: bool) -> Result<Registrations, ScanErr
         app_paths(&mut apps);
         packages(&mut apps).map_err(|_| ScanError)?;
     }
-    for path in paths {
-        if !local(path) {
-            return Err(ScanError);
-        }
-        directory(&mut apps, path)?;
-    }
+    paths.refresh(&mut apps, directory);
     Ok(apps)
 }
 

@@ -121,3 +121,24 @@ fn rounded_prefix_reveal_skips_history() {
         assert!(!s.navigate(Direction::Up));
     }
 }
+
+#[test]
+fn history_restores_bound_operand() {
+    for (input, suffix, expected) in [("10000", " + 1", "10,001"), ("1/3", " * 3", "1")] {
+        let mut s = tab(input);
+        let query = format!("{}{suffix}", s.query());
+        s.edit_from(s.query().len(), query.clone());
+        let id = Router::new(s.active().unwrap()).begin_session(&mut s);
+        assert!(s.confirm(id, preview(&s), Confirmation::Copy));
+        s.apply(Event::Completed { restore: true }, Duration::ZERO);
+        s.apply(Event::Open(None), Duration::ZERO);
+        assert!(s.navigate(Direction::Up));
+        assert_eq!(s.query(), query);
+        assert_eq!(display(&s), expected);
+        assert!(s.navigate(Direction::Down));
+        assert!(s.prefix().is_none());
+        assert!(s.navigate(Direction::Up));
+        s.edit(query);
+        assert!(s.prefix().is_none());
+    }
+}

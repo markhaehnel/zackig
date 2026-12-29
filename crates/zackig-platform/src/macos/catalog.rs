@@ -138,7 +138,7 @@ fn scan_installed_root(
     Ok(())
 }
 
-pub fn scan(paths: &[PathBuf], installed: bool) -> Result<Registrations, ScanError> {
+pub fn scan(paths: &mut crate::PortableRoots, installed: bool) -> Result<Registrations, ScanError> {
     let mut apps = Registrations::default();
     let volumes = Volumes::snapshot()?;
     if installed {
@@ -175,13 +175,9 @@ pub fn scan(paths: &[PathBuf], installed: bool) -> Result<Registrations, ScanErr
             }
         });
     }
-    for root in paths {
-        visit(
-            root,
-            |p| volumes.local(p),
-            |p| inspect(&mut apps, p, &volumes),
-        )?;
-    }
+    paths.refresh(&mut apps, |apps, root| {
+        visit(root, |p| volumes.local(p), |p| inspect(apps, p, &volumes))
+    });
     Ok(apps)
 }
 

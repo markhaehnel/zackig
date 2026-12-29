@@ -156,8 +156,8 @@ impl Session {
             return false;
         };
         self.revision = None;
-        self.prefix = None;
         query.clone_into(&mut self.query);
+        self.prefix = self.history.prefix().cloned();
         true
     }
 
@@ -196,13 +196,13 @@ impl Session {
             }
             Event::Launched(id) if self.expiry.is_some_and(|(owner, _)| id == owner) => {
                 self.expiry = None;
-                self.prefix = None;
-                self.history.record(std::mem::take(&mut self.query));
+                self.history
+                    .record_bound(std::mem::take(&mut self.query), self.prefix.take());
                 return vec![Effect::SyncQuery];
             }
             Event::Completed { restore } if self.active.is_some() => {
-                self.prefix = None;
-                self.history.record(std::mem::take(&mut self.query));
+                self.history
+                    .record_bound(std::mem::take(&mut self.query), self.prefix.take());
                 let mut effects = vec![Effect::SyncQuery];
                 effects.extend(self.dismiss(restore, now));
                 return effects;
@@ -220,15 +220,15 @@ impl Session {
             Event::Pressed(target) => {
                 self.pressed = true;
                 if self.active.is_some() {
-                    return self.dismiss(true, now);
+                    return self.dismiss_draft(true, now);
                 }
                 return self.open(target, now);
             }
             Event::Released => self.pressed = false,
             Event::Open(target) if self.active.is_none() => return self.open(target, now),
-            Event::Escape if self.active.is_some() => return self.dismiss(true, now),
+            Event::Escape if self.active.is_some() => return self.dismiss_draft(true, now),
             Event::Blur(id) | Event::Failed(Failure::Show(id)) if self.active == Some(id) => {
-                return self.dismiss(false, now);
+                return self.dismiss_draft(false, now);
             }
             Event::TargetGone(id) if self.target == Some(id) => self.target = None,
             _ => {}
@@ -250,6 +250,16 @@ impl Session {
             Some(_) => vec![Effect::SelectAll, Effect::Show(id)],
             None => vec![Effect::Show(id)],
         }
+    }
+
+    fn dismiss_draft(&mut self, restore: bool, now: Duration) -> Vec<Effect> {
+        let mut effects = self.dismiss(restore, now);
+        if self.query.is_empty() {
+            // An empty editor can still hold deleted text in Undo. Reset
+            // after Hide succeeds, before any fallible focus restoration.
+            effects.insert(1, Effect::SyncQuery);
+        }
+        effects
     }
 
     fn dismiss(&mut self, restore: bool, now: Duration) -> Vec<Effect> {
@@ -380,14 +390,17 @@ mod tests {
         let a = s.active().unwrap();
         assert_eq!(
             s.apply(Event::Escape, now),
-            [Effect::Hide, Effect::Restore(target)]
+            [Effect::Hide, Effect::SyncQuery, Effect::Restore(target)]
         );
         s.apply(Event::Open(None), now);
         let b = s.active().unwrap();
         assert_ne!(a, b);
         assert!(s.apply(Event::Blur(a), now).is_empty());
         assert_eq!(s.active(), Some(b));
-        assert_eq!(s.apply(Event::Blur(b), now), [Effect::Hide]);
+        assert_eq!(
+            s.apply(Event::Blur(b), now),
+            [Effect::Hide, Effect::SyncQuery]
+        );
         assert_eq!(s.active(), None);
     }
 
@@ -401,7 +414,7 @@ mod tests {
         assert!(s.apply(press, now).is_empty());
         s.apply(Event::TargetGone(target), now);
         s.apply(Event::Released, now);
-        assert_eq!(s.apply(press, now), [Effect::Hide]);
+        assert_eq!(s.apply(press, now), [Effect::Hide, Effect::SyncQuery]);
         assert!(s.apply(press, now).is_empty());
     }
 
@@ -413,7 +426,7 @@ mod tests {
         let id = s.active().unwrap();
         assert_eq!(
             s.apply(Event::Failed(Failure::Show(id)), now),
-            [Effect::Hide]
+            [Effect::Hide, Effect::SyncQuery]
         );
         s.apply(Event::Open(None), now);
         assert!(s.apply(Event::Failed(Failure::Show(id)), now).is_empty());
@@ -432,10 +445,13 @@ mod tests {
         assert_eq!(s.active(), Some(id));
         assert_eq!(
             s.apply(Event::Pressed(None), now),
-            [Effect::Hide, Effect::Restore(target)]
+            [Effect::Hide, Effect::SyncQuery, Effect::Restore(target)]
         );
         s.apply(Event::Failed(Failure::Hide), now);
-        assert_eq!(s.apply(Event::Blur(id), now), [Effect::Hide]);
+        assert_eq!(
+            s.apply(Event::Blur(id), now),
+            [Effect::Hide, Effect::SyncQuery]
+        );
         s.apply(Event::Open(None), now);
         let next = s.active();
         s.apply(Event::Failed(Failure::Hide), now);

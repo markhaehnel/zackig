@@ -106,6 +106,7 @@ pub struct Index {
     store: Option<crate::Store>,
     pub(crate) cache: Option<AppCache>,
     preview: bool,
+    pub(crate) unavailable_roots: usize,
     generation: u64,
     icons: HashMap<AppId, Option<Arc<RenderImage>>>,
 }
@@ -230,6 +231,7 @@ impl Panel {
         // Revoke the old root set before scheduling its replacement.
         if self.monitor.is_some() {
             self.cancel_action(false);
+            self.index.unavailable_roots = 0;
             self.index.search.replace_catalog(Catalog::default());
             self.refresh_catalog(false);
         }
@@ -243,7 +245,7 @@ impl Panel {
             {
                 generation += 1;
                 if tx
-                    .send_blocking((generation, desktop, catalog, true))
+                    .send_blocking((generation, desktop, catalog, true, 0))
                     .is_err()
                 {
                     return;
@@ -265,20 +267,27 @@ impl Panel {
                     }
                 }
             }
+            let mut portable = zackig_platform::PortableRoots::new(&roots);
             loop {
                 if done.load(Ordering::Acquire) {
                     break;
                 }
                 generation += 1;
                 let desktop = Arc::new(Discovery::default());
-                if let Ok(catalog) = desktop.scan(&roots)
+                if let Ok(catalog) = desktop.refresh(&mut portable, true)
                     && !done.load(Ordering::Acquire)
                 {
                     if let Some(cache) = &cache {
                         cache.save(&roots, &catalog);
                     }
                     if tx
-                        .send_blocking((generation, desktop, catalog, false))
+                        .send_blocking((
+                            generation,
+                            desktop,
+                            catalog,
+                            false,
+                            portable.unavailable(),
+                        ))
                         .is_err()
                     {
                         break;
@@ -292,11 +301,12 @@ impl Panel {
             }
         });
         let worker = cx.spawn(async move |panel, cx| {
-            while let Ok((generation, desktop, catalog, preview)) = rx.recv().await {
+            while let Ok((generation, desktop, catalog, preview, unavailable)) = rx.recv().await {
                 if panel
                     .update(cx, |panel, cx| {
                         if panel.index.publish_active(&retired, generation, catalog) {
                             panel.index.preview = preview;
+                            panel.index.unavailable_roots = unavailable;
                             if let Some(life) = &mut panel.lifecycle {
                                 life.desktop.discovery = desktop;
                             }

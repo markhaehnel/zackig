@@ -1,6 +1,6 @@
 use crate::{
     ConfigFile, Panel, Reloads, Runtime,
-    config_file::{NativeSettings, native_key},
+    config_file::{ConfigEvent, NativeSettings, native_key},
 };
 use global_hotkey::HotKeyState;
 use gpui_kit::component::ThemeMode;
@@ -129,6 +129,7 @@ pub(crate) struct Lifecycle {
     watch_task: Task<()>,
     config_path: std::path::PathBuf,
     diagnostic: Option<Diagnostic>,
+    pub(crate) watch_failed: bool,
     _instance: Option<Instance>,
     _tray: Option<tray_icon::TrayIcon>,
     _watch: Option<notify::RecommendedWatcher>,
@@ -220,7 +221,7 @@ impl Panel {
         let tray = tray(menu_tx)
             .map_err(|_| eprintln!("Cannot create Zackig menu."))
             .ok();
-        let (watch, changes) = match file.watch() {
+        let (watch, mut changes) = match file.watch() {
             Ok((watch, events)) => (Some(watch), Some(events)),
             Err(_) => {
                 eprintln!("Cannot watch config.toml. Restart Zackig after editing.");
@@ -247,6 +248,7 @@ impl Panel {
                 );
             }
             let mut first = Some(ready);
+            let mut watch_failed = changes.is_none();
             loop {
                 let input = file.clone();
                 let next = cx
@@ -266,6 +268,9 @@ impl Panel {
                 };
                 if panel
                     .update_in(cx, |panel, window, cx| {
+                        if let Some(life) = &mut panel.lifecycle {
+                            life.watch_failed = watch_failed;
+                        }
                         panel.publish_config(&runtime, result, window, cx);
                         if !panel.shortcut_registered() {
                             panel.ensure_manual_recovery(window, cx);
@@ -278,18 +283,22 @@ impl Panel {
                 if let Some(ready) = first.take() {
                     let _ = ready.try_send(());
                 }
-                let Some(changes) = &changes else {
+                let Some(events) = &changes else {
                     // Retain the binding even if the directory cannot be watched.
                     std::future::pending::<()>().await;
                     break;
                 };
-                if changes.recv().await.is_err() {
-                    std::future::pending::<()>().await;
-                }
+                let Ok(event) = events.recv().await else {
+                    watch_failed = true;
+                    changes = None;
+                    continue;
+                };
                 cx.background_executor()
                     .timer(Duration::from_millis(120))
                     .await;
-                let _ = changes.try_recv();
+                let pending = events.try_recv();
+                watch_failed =
+                    event == ConfigEvent::WatchError || pending == Ok(ConfigEvent::WatchError);
             }
         });
         self.lifecycle = Some(Lifecycle {
@@ -303,6 +312,7 @@ impl Panel {
             watch_task,
             config_path,
             diagnostic: None,
+            watch_failed: watch.is_none(),
             _instance: Some(instance),
             _tray: tray,
             _watch: watch,

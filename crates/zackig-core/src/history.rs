@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use zackig_calc::BoundOperand;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Direction {
@@ -6,8 +7,13 @@ pub enum Direction {
     Down,
 }
 
+struct Entry {
+    query: String,
+    prefix: Option<BoundOperand>,
+}
+
 pub struct History {
-    entries: VecDeque<String>,
+    entries: VecDeque<Entry>,
     capacity: usize,
     cursor: Option<usize>,
 }
@@ -32,12 +38,16 @@ impl History {
     }
 
     pub fn record(&mut self, query: String) {
+        self.record_bound(query, None);
+    }
+
+    pub(crate) fn record_bound(&mut self, query: String, prefix: Option<BoundOperand>) {
         self.exit();
         if self.capacity == 0 || query.is_empty() {
             return;
         }
-        self.entries.retain(|entry| entry != &query);
-        self.entries.push_front(query);
+        self.entries.retain(|entry| entry.query != query);
+        self.entries.push_front(Entry { query, prefix });
         self.entries.truncate(self.capacity);
     }
 
@@ -48,7 +58,11 @@ impl History {
             Direction::Up => Some(self.cursor.map_or(0, |i| (i + 1).min(oldest))),
             Direction::Down => self.cursor?.checked_sub(1),
         };
-        Some(self.cursor.map_or("", |i| self.entries[i].as_str()))
+        Some(self.cursor.map_or("", |i| self.entries[i].query.as_str()))
+    }
+
+    pub(crate) fn prefix(&self) -> Option<&BoundOperand> {
+        self.entries[self.cursor?].prefix.as_ref()
     }
 
     pub(crate) fn browsing(&self) -> bool {

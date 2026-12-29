@@ -129,6 +129,23 @@ impl Instance {
 mod tests {
     use super::*;
     #[test]
+    fn failed_portable_scan_preserves_installed_targets_and_discards_partial_reads() {
+        let mut installed = Registrations::default();
+        installed.package("native", "Installed");
+        let mut roots = PortableRoots::new(&["offline".into()]);
+        roots.refresh(&mut installed, |partial, _| {
+            partial.executable("Partial.exe".into(), "Partial");
+            Err(ScanError)
+        });
+        assert_eq!(roots.unavailable(), 1);
+        assert_eq!(installed.entries.len(), 1);
+        assert!(
+            matches!(&installed.entries[&AppId("package:native".into())].1,
+            Target::Package(id) if id == "native")
+        );
+    }
+
+    #[test]
     fn obsolete_target_cannot_consume_replacement() {
         let targets = Targets::new();
         let a = targets.capture(1);
@@ -252,6 +269,56 @@ impl Registrations {
     }
 }
 
+/// One monitor owns these snapshots for exactly one configured set of
+/// directories. A replacement monitor never inherits revoked registrations.
+pub struct PortableRoots {
+    roots: Vec<(PathBuf, Registrations)>,
+    unavailable: usize,
+}
+
+impl PortableRoots {
+    pub fn new(paths: &[PathBuf]) -> Self {
+        Self {
+            roots: paths
+                .iter()
+                .map(|p| (p.clone(), Registrations::default()))
+                .collect(),
+            unavailable: 0,
+        }
+    }
+
+    pub fn unavailable(&self) -> usize {
+        self.unavailable
+    }
+
+    fn refresh(
+        &mut self,
+        apps: &mut Registrations,
+        scan: impl Fn(&mut Registrations, &Path) -> Result<(), ScanError>,
+    ) {
+        self.unavailable = 0;
+        for (path, previous) in &mut self.roots {
+            let mut current = Registrations::default();
+            if scan(&mut current, path).is_ok() {
+                *previous = current;
+            } else {
+                self.unavailable += 1;
+            }
+            // Portable sources contribute only bundles and executables.
+            // Reapply native identity and path deduplication in source order.
+            for (entry, target) in previous.entries.values() {
+                if let Target::File(path) = target {
+                    apps.bundle(
+                        path.clone(),
+                        &entry.name,
+                        entry.id.0.strip_prefix("bundle:"),
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// A worker builds its own target map. Publish the entire Discovery with
 /// the matching catalog only after the UI accepts the scan generation.
 #[derive(Default)]
@@ -276,10 +343,10 @@ impl Discovery {
     }
 
     pub fn scan(&self, paths: &[PathBuf]) -> Result<Catalog, ScanError> {
-        self.collect(paths, true)
+        self.refresh(&mut PortableRoots::new(paths), true)
     }
     pub fn scan_roots(&self, paths: &[PathBuf]) -> Result<Catalog, ScanError> {
-        self.collect(paths, false)
+        self.refresh(&mut PortableRoots::new(paths), false)
     }
     pub fn valid_root(path: &Path) -> bool {
         catalog::local(path) && path.parent().is_some() && path.is_dir()
@@ -287,8 +354,15 @@ impl Discovery {
     pub fn standard_roots() -> Vec<PathBuf> {
         catalog::roots()
     }
-    fn collect(&self, paths: &[PathBuf], installed: bool) -> Result<Catalog, ScanError> {
-        let apps = catalog::scan(paths, installed)?;
+    pub fn refresh(
+        &self,
+        roots: &mut PortableRoots,
+        installed: bool,
+    ) -> Result<Catalog, ScanError> {
+        let apps = catalog::scan(roots, installed)?;
+        if !installed && roots.unavailable > 0 && roots.unavailable == roots.roots.len() {
+            return Err(ScanError);
+        }
         let catalog = apps.catalog();
         *self.0.write().unwrap() = apps
             .entries

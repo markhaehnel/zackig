@@ -57,19 +57,14 @@ impl ConfigFile {
     /// Watch the parent so an editor replacing the inode cannot detach us.
     pub(crate) fn watch(
         &self,
-    ) -> notify::Result<(notify::RecommendedWatcher, async_channel::Receiver<()>)> {
+    ) -> notify::Result<(
+        notify::RecommendedWatcher,
+        async_channel::Receiver<ConfigEvent>,
+    )> {
         let (tx, rx) = async_channel::bounded(1);
         let mut watcher =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                if event.is_ok_and(|e| {
-                    !e.kind.is_access()
-                        && (e.paths.is_empty()
-                            || e.paths
-                                .iter()
-                                .any(|p| p.file_name() == Some("config.toml".as_ref())))
-                }) {
-                    let _ = tx.try_send(());
-                }
+                config_event(event, &tx);
             })?;
         watcher.watch(self.path.parent().unwrap(), RecursiveMode::NonRecursive)?;
         Ok((watcher, rx))
@@ -288,5 +283,41 @@ impl SettingsBackend for NativeSettings {
                 .executor
                 .spawn(async move { zackig_platform::set_login(enabled).is_ok() })
                 .await
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum ConfigEvent {
+    Changed,
+    WatchError,
+}
+
+fn config_event(event: notify::Result<notify::Event>, tx: &async_channel::Sender<ConfigEvent>) {
+    let Ok(event) = event else {
+        // Preserve the warning even when an edit already queued a reload.
+        let _ = tx.force_send(ConfigEvent::WatchError);
+        return;
+    };
+    if event.need_rescan()
+        || (!event.kind.is_access()
+            && (event.paths.is_empty()
+                || event
+                    .paths
+                    .iter()
+                    .any(|p| p.file_name() == Some("config.toml".as_ref()))))
+    {
+        let _ = tx.try_send(ConfigEvent::Changed);
+    }
+}
+
+#[test]
+fn watcher_error_requests_rescan() {
+    let (tx, rx) = async_channel::bounded(1);
+    for queued in [false, true] {
+        if queued {
+            tx.try_send(ConfigEvent::Changed).unwrap();
+        }
+        config_event(Err(notify::Error::generic("failed")), &tx);
+        assert_eq!(rx.try_recv(), Ok(ConfigEvent::WatchError));
     }
 }

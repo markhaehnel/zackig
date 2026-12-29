@@ -50,15 +50,21 @@ pub(crate) fn literal(text: &str) -> Result<RBig, Outcome> {
         let sep = text.as_bytes()[index] as char;
         let whole = &text[..index];
         let fraction = &text[index + 1..];
-        if whole.contains(sep) {
-            return Err(CalcError::Grouping.into());
-        }
+        let (whole, fraction) = if whole.contains(sep) {
+            // Repeated separators of one kind can only mark thousands.
+            if whole.contains(if sep == '.' { ',' } else { '.' }) {
+                return Err(CalcError::Grouping.into());
+            }
+            (text, "")
+        } else {
+            (whole, fraction)
+        };
         let mut groups = whole.split(['.', ',']);
         let first = groups.next().unwrap();
         if whole != first && (!(1..=3).contains(&first.len()) || groups.any(|g| g.len() != 3)) {
             return Err(CalcError::Grouping.into());
         }
-        if fraction.is_empty() {
+        if fraction.is_empty() && whole != text {
             return Err(Outcome::Incomplete);
         }
         (whole.replace(['.', ','], ""), fraction)

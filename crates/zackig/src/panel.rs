@@ -527,6 +527,21 @@ impl Panel {
         }
     }
 
+    fn monitoring_warning(&self) -> Option<String> {
+        if self.config_error().is_some() || self.action_error.is_some() {
+            return None;
+        }
+        if self
+            .lifecycle
+            .as_ref()
+            .is_some_and(|life| life.watch_failed)
+        {
+            return Some("Config monitoring interrupted. Restart after editing.".into());
+        }
+        let count = self.index.unavailable_roots;
+        (count > 0).then(|| format!("Unavailable app folders: {count}. Check additional_paths."))
+    }
+
     pub fn query(&self) -> String {
         self.session.query().to_owned()
     }
@@ -651,6 +666,9 @@ impl Render for Panel {
                         self.action_error.filter(|_| self.config_error().is_none()),
                         |view, error| view.child(div().text_sm().child(error.message())),
                     )
+                    .when_some(self.monitoring_warning(), |view, warning| {
+                        view.child(div().text_sm().child(warning))
+                    })
                     .child(Input::new(&self.input)),
             )
             .when(!self.router.rows().is_empty(), |view| {
@@ -741,6 +759,42 @@ mod tests {
         });
         cx.run_until_parked();
         panel.read_with(cx, |panel, _| assert!(panel.formats.is_none()));
+    }
+
+    #[gpui::test]
+    fn empty_dismissal_forgets_undo(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut panel = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                let mut panel = Panel::new(window, cx);
+                panel.session.apply(Event::Open(None), Duration::ZERO);
+                panel
+            });
+            panel = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let panel = panel.unwrap();
+        cx.simulate_input("private");
+        panel.read_with(cx, |p, _| assert_eq!(p.query(), "private"));
+        cx.simulate_keystrokes(if cfg!(windows) {
+            "ctrl-a backspace"
+        } else {
+            "cmd-a backspace"
+        });
+        cx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                assert!(p.query().is_empty());
+                for effect in p.session.apply(Event::Escape, Duration::ZERO) {
+                    if effect == zackig_core::Effect::SyncQuery {
+                        p.sync_query(window, cx);
+                    }
+                }
+                p.session.apply(Event::Open(None), Duration::from_secs(31));
+            })
+        });
+        cx.simulate_keystrokes(if cfg!(windows) { "ctrl-z" } else { "cmd-z" });
+        panel.read_with(cx, |p, cx| assert!(p.input.read(cx).value().is_empty()));
     }
 
     #[gpui::test]

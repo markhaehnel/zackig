@@ -177,3 +177,41 @@ fn redirected_roots_are_not_traversed() {
     assert!(!Discovery::valid_root(&redirect));
     assert!(Discovery::default().scan_roots(&[redirect]).is_err());
 }
+
+#[test]
+fn mixed_roots_cold_start_and_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let healthy = dir.path().join("healthy");
+    fs::create_dir(&healthy).unwrap();
+    fixture(&healthy);
+    let mut index = Index::default();
+    for generation in 1..=2 {
+        let missing = dir.path().join(format!("missing-{generation}"));
+        let scanner = Discovery::default();
+        let mut roots = zackig_platform::PortableRoots::new(&[missing.clone(), healthy.clone()]);
+        let catalog = scanner.refresh(&mut roots, false).unwrap();
+        assert_eq!(roots.unavailable(), 1);
+        let id = catalog.entries().next().unwrap().id.clone();
+        assert!(index.publish(generation, catalog));
+        assert!(index.search.get(&id).is_some());
+        assert!(scanner.target(&id).is_some());
+
+        // The formerly missing root comes online while the healthy one
+        // disconnects. Keep its last good registry only in this monitor.
+        fs::create_dir(&missing).unwrap();
+        let offline = dir.path().join("offline");
+        fs::rename(&healthy, &offline).unwrap();
+        let next = Discovery::default();
+        assert!(next.refresh(&mut roots, false).unwrap().get(&id).is_some());
+        assert!(next.target(&id).is_some());
+        let mut replaced = zackig_platform::PortableRoots::new(&[missing, healthy.clone()]);
+        assert!(
+            next.refresh(&mut replaced, false)
+                .unwrap()
+                .get(&id)
+                .is_none()
+        );
+        assert!(next.target(&id).is_none());
+        fs::rename(offline, &healthy).unwrap();
+    }
+}

@@ -130,3 +130,13 @@ fn boundaries_and_cancellation() {
         );
     }
 }
+
+#[test]
+fn repeated_thousands_groups() {
+    for text in ["1,234,567", "1.234.567"] {
+        assert_eq!(exact(text), 1234567.into());
+    }
+    for text in ["1,234,56", "1,234.567,890", "1234.567.890"] {
+        assert_eq!(calc(text), Outcome::Invalid(CalcError::Grouping));
+    }
+}

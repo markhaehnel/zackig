@@ -227,8 +227,7 @@ impl ForegroundTracker {
         // SAFETY: out-of-context callbacks run on this message loop. A denied
         // hook leaves an empty history, with enumeration as the fallback.
         Self(unsafe {
-            record(GetForegroundWindow());
-            SetWinEventHook(
+            let hook = SetWinEventHook(
                 EVENT_SYSTEM_FOREGROUND,
                 EVENT_SYSTEM_FOREGROUND,
                 ptr::null_mut(),
@@ -236,7 +235,11 @@ impl ForegroundTracker {
                 0,
                 0,
                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-            )
+            );
+            if !hook.is_null() {
+                record(GetForegroundWindow());
+            }
+            hook
         })
     }
 }
