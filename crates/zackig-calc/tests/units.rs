@@ -131,3 +131,24 @@ fn scaling_alone_does_not_determine_m() {
     assert_eq!(converted("2h / 2 in m"), ("60".into(), "min".into()));
     assert_eq!(calc("1kg / 2 / 5kg"), calc("0.1"));
 }
+
+#[test]
+fn mixed_duration_resolves_before_product() {
+    assert_eq!(converted("1h + 10% in m"), ("66".into(), "min".into()));
+    assert_eq!(calc("1h 30m / 2h"), calc("0.75"));
+    assert_eq!(calc("(1h + 30m) / 2h"), calc("0.75"));
+    assert_eq!(calc("30m 15s / 1h"), calc("1815/3600"));
+    assert_eq!(
+        converted("54m / (1h 30m) in m/s"),
+        ("0.01".into(), "m/s".into())
+    );
+}
+
+#[test]
+fn fractional_named_units_match_symbols() {
+    assert_eq!(converted("1/2 square metre"), ("0.5".into(), "m²".into()));
+    assert_eq!(
+        converted("1/2 cubic metres in L"),
+        ("500".into(), "L".into())
+    );
+}

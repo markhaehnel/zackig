@@ -51,13 +51,17 @@ pub(crate) fn parse(tokens: Vec<Token<'_>>) -> Result<Vec<Instruction>, Outcome>
         tokens: tokens.into_iter(),
         program: Vec::new(),
     };
-    parser.expression(0, 0)?;
-    match parser.tokens.next() {
-        None => {
-            parser.resolve_m()?;
-            Ok(parser.program)
-        }
-        Some(Word(_))
+    let parsed = parser
+        .expression(0, 0)
+        .and_then(|_| match parser.tokens.next() {
+            None => parser.resolve_m(),
+            Some(Word(_)) => Err(Outcome::NoMatch),
+            _ => Err(CalcError::Syntax.into()),
+        });
+    // Once a measure was recognized, a partial word anywhere after it
+    // must not make the launch worker learn the expression as an app.
+    match parsed {
+        Err(Outcome::NoMatch)
             if parser
                 .program
                 .iter()
@@ -65,8 +69,33 @@ pub(crate) fn parse(tokens: Vec<Token<'_>>) -> Result<Vec<Instruction>, Outcome>
         {
             Err(Outcome::Incomplete)
         }
-        Some(Word(_)) => Err(Outcome::NoMatch),
-        _ => Err(CalcError::Syntax.into()),
+        _ => parsed.map(|_| parser.program),
+    }
+}
+
+// Track just enough context to disambiguate m locally before a sum
+// becomes an operand of another expression.
+enum Measure {
+    Scalar,
+    Time,
+    Other,
+    Ambiguous(Vec<usize>),
+}
+
+impl Measure {
+    fn compatible(self, rhs: Self, minutes: &mut Vec<usize>) -> Self {
+        match (self, rhs) {
+            (Self::Ambiguous(mut left), Self::Ambiguous(right)) => {
+                left.extend(right);
+                Self::Ambiguous(left)
+            }
+            (Self::Time, Self::Ambiguous(indices)) | (Self::Ambiguous(indices), Self::Time) => {
+                minutes.extend(indices);
+                Self::Time
+            }
+            (Self::Time, Self::Time) => Self::Time,
+            _ => Self::Other,
+        }
     }
 }
 
@@ -75,52 +104,70 @@ impl Parser<'_> {
         if self.ambiguous.is_empty() {
             return Ok(());
         }
-        let mut unit_count = 0;
-        let mut time = false;
-        let mut product = false;
-        // Only products of two measured operands resolve m as length.
-        // Multiplication by a scalar leaves the ambiguity intact.
-        let mut measured = Vec::new();
-        for instruction in &self.program {
+        let mut ambiguous = self.ambiguous.iter().copied().peekable();
+        let mut minutes = Vec::new();
+        let mut stack: Vec<Measure> = Vec::new();
+        for (index, instruction) in self.program.iter().enumerate() {
             match instruction {
                 Instruction::Attach(unit) | Instruction::Convert(unit) => {
-                    unit_count += 1;
-                    time |= unit.is_time();
-                    *measured.last_mut().ok_or(CalcError::Syntax)? = true;
-                }
-                Instruction::Push(_) => measured.push(false),
-                Instruction::Apply(op) => {
-                    let right = measured.pop().ok_or(CalcError::Syntax)?;
-                    let left = measured.last_mut().ok_or(CalcError::Syntax)?;
-                    product |= match op {
-                        Binary::Mul | Binary::Div => *left && right,
-                        Binary::Pow => *left,
-                        _ => false,
+                    let measure = if ambiguous.next_if_eq(&index).is_some() {
+                        Measure::Ambiguous(vec![index])
+                    } else if unit.is_time() {
+                        Measure::Time
+                    } else {
+                        Measure::Other
                     };
-                    *left |= right;
+                    let prior = stack.pop().ok_or(CalcError::Syntax)?;
+                    stack.push(if matches!(instruction, Instruction::Convert(_)) {
+                        prior.compatible(measure, &mut minutes)
+                    } else {
+                        measure
+                    });
+                }
+                Instruction::Push(_) => stack.push(Measure::Scalar),
+                Instruction::Apply(op) => {
+                    let right = stack.pop().ok_or(CalcError::Syntax)?;
+                    let left = stack.pop().ok_or(CalcError::Syntax)?;
+                    stack.push(match (op, left, right) {
+                        (_, Measure::Scalar, Measure::Scalar) => Measure::Scalar,
+                        // A scalar factor or relative percentage preserves the unit.
+                        // Evaluation still rejects addition of a plain scalar.
+                        (
+                            Binary::Mul | Binary::Div | Binary::Add | Binary::Sub,
+                            measure,
+                            Measure::Scalar,
+                        ) => measure,
+                        (Binary::Mul | Binary::Of | Binary::Off, Measure::Scalar, measure) => {
+                            measure
+                        }
+                        (Binary::Add | Binary::Sub, left, right) => {
+                            left.compatible(right, &mut minutes)
+                        }
+                        // Products of measured values and powers use metres.
+                        _ => Measure::Other,
+                    });
                 }
                 _ => {}
             }
         }
-        // m in a duration sum is minutes, while m/s and products of
-        // lengths use metres. A requested time unit also resolves m.
-        if time && !product {
-            for &index in &self.ambiguous {
-                match &mut self.program[index] {
-                    Instruction::Attach(unit) | Instruction::Convert(unit) => {
-                        *unit = Unit::parse("min").unwrap()
-                    }
-                    _ => unreachable!("only unit instructions are marked"),
-                }
-            }
-        } else if unit_count == self.ambiguous.len() && !product {
+        if matches!(stack.last(), Some(Measure::Ambiguous(_))) {
             return Err(CalcError::AmbiguousUnit.into());
+        }
+        for index in minutes {
+            match &mut self.program[index] {
+                Instruction::Attach(unit) | Instruction::Convert(unit) => {
+                    *unit = Unit::parse("min").unwrap()
+                }
+                _ => unreachable!("only unit instructions are marked"),
+            }
         }
         Ok(())
     }
 
-    fn unit(&mut self, target: bool) -> Result<Option<Unit>, Outcome> {
-        let tokens = self.tokens.as_slice();
+    fn recognize_unit(
+        tokens: &[Token<'_>],
+        target: bool,
+    ) -> Result<(Option<Unit>, usize), Outcome> {
         let (unit, count) = match tokens {
             [Word(kind @ ("square" | "cubic")), Word(name), ..] => {
                 let suffix = if *kind == "square" { '²' } else { '³' };
@@ -156,6 +203,12 @@ impl Parser<'_> {
             [Word(name), ..] => (Unit::parse(name), 1),
             _ => (None, 0),
         };
+        Ok((unit, count))
+    }
+
+    fn unit(&mut self, target: bool) -> Result<Option<Unit>, Outcome> {
+        let tokens = self.tokens.as_slice();
+        let (unit, count) = Self::recognize_unit(tokens, target)?;
         if unit.is_some() {
             if count == 1 && matches!(tokens[0], Word("m")) {
                 self.ambiguous.push(self.program.len());
@@ -201,9 +254,8 @@ impl Parser<'_> {
                 self.program.push(Instruction::Push(literal(text)?));
                 // A simple fraction followed by a unit is one measurement.
                 if matches!(min, 0 | 2 | 5)
-                    && let [Symbol('/'), Literal(den), next, ..] = self.tokens.as_slice()
-                    && (matches!(next, Word(name) if Unit::parse(name).is_some())
-                        || matches!(next, Symbol('°')))
+                    && let [Symbol('/'), Literal(den), rest @ ..] = self.tokens.as_slice()
+                    && Self::recognize_unit(rest, false)?.0.is_some()
                 {
                     self.program.push(Instruction::Push(literal(den)?));
                     self.program.push(Instruction::Apply(Binary::Div));

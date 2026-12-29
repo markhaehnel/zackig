@@ -151,6 +151,8 @@ fn measurements_never_train_app_queries() {
         "3ft in",
         "2°C in °",
         "2kg i",
+        "2kg * sqrt",
+        "2kg * sq",
         "3ft to m/s +",
     ] {
         let id = router.begin(input);
