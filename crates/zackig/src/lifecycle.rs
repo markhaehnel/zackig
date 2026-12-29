@@ -4,7 +4,10 @@ use gpui_kit::{
     AnyWindowHandle, App, AppContext, Bounds, Context, Entity, Subscription, Task, Window,
     WindowBounds, WindowOptions, px, size,
 };
-use std::time::{Duration, Instant};
+use std::{
+    io,
+    time::{Duration, Instant},
+};
 use zackig_core::{Effect, Event, Failure, Session};
 use zackig_platform::{Desktop, Instance, NativeDesktop};
 
@@ -124,15 +127,22 @@ impl Panel {
                     cx.background_executor()
                         .timer(Duration::from_millis(300))
                         .await;
-                    let (guard, requested) = cx
-                        .background_executor()
-                        .spawn(async move {
-                            let requested = watcher.manual_open_requested();
-                            (watcher, requested)
-                        })
-                        .await;
+                    let result =
+                        cx.background_executor()
+                            .spawn(async move {
+                                poll_manual_open(watcher, Instance::manual_open_requested)
+                            })
+                            .await;
+                    let (guard, requested) = match result {
+                        Ok(next) => next,
+                        Err(error) => {
+                            eprintln!("Cannot monitor manual launches: {error}. Restart Zackig.");
+                            let _ = cx.update(|_, cx| cx.quit());
+                            break;
+                        }
+                    };
                     watcher = guard;
-                    if requested.unwrap_or(false)
+                    if requested
                         && panel
                             .update_in(cx, |panel, window, cx| {
                                 panel.manual_open(window, cx);
@@ -176,10 +186,7 @@ impl Panel {
                         }));
                     life.desktop.show(id)
                 }
-                Effect::Hide => {
-                    life.activation = None;
-                    life.desktop.hide()
-                }
+                Effect::Hide => finish_hide(&mut life.activation, life.desktop.hide()),
                 Effect::Restore(target) if may_restore => life.desktop.restore(target),
                 Effect::Restore(_) => Ok(()),
             };
@@ -200,5 +207,51 @@ impl Lifecycle {
         } else {
             self.desktop.foreground()
         }
+    }
+}
+
+fn poll_manual_open(
+    mut guard: Instance,
+    poll: impl FnOnce(&mut Instance) -> io::Result<bool>,
+) -> io::Result<(Instance, bool)> {
+    let requested = poll(&mut guard)?;
+    Ok((guard, requested))
+}
+
+fn finish_hide(
+    activation: &mut Option<Subscription>,
+    result: Result<(), Failure>,
+) -> Result<(), Failure> {
+    result?;
+    *activation = None;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_poll_reports_error_and_releases_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = Instance::acquire(dir.path()).unwrap().unwrap();
+        let result = poll_manual_open(guard, |_| Err(io::ErrorKind::PermissionDenied.into()));
+        assert!(Instance::acquire(dir.path()).unwrap().is_some());
+        assert_eq!(
+            result.err().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn failed_hide_keeps_blur_observer_until_native_hide_succeeds() {
+        let mut observer = Some(Subscription::new(|| {}));
+        assert_eq!(
+            finish_hide(&mut observer, Err(Failure::Hide)),
+            Err(Failure::Hide)
+        );
+        assert!(observer.is_some());
+        finish_hide(&mut observer, Ok(())).unwrap();
+        assert!(observer.is_none());
     }
 }

@@ -38,6 +38,7 @@ pub struct Session {
     active: Option<Activation>,
     target: Option<TargetId>,
     pressed: bool,
+    pending_hide: Option<(Activation, Option<TargetId>)>,
 }
 
 impl Session {
@@ -46,7 +47,16 @@ impl Session {
     }
 
     pub fn apply(&mut self, event: Event, _now: Duration) -> Vec<Effect> {
+        // Native hide is synchronous. Only its immediate failure can undo
+        // this dismissal. Any intervening event commits it.
+        let pending = self.pending_hide.take();
         match event {
+            Event::Failed(Failure::Hide) => {
+                if let Some((id, target)) = pending {
+                    self.active = Some(id);
+                    self.target = target;
+                }
+            }
             Event::Pressed(_) if self.pressed => return vec![],
             Event::Pressed(target) => {
                 self.pressed = true;
@@ -76,9 +86,10 @@ impl Session {
     }
 
     fn dismiss(&mut self, restore: bool) -> Vec<Effect> {
-        self.active = None;
+        let prior = self.target.take();
+        self.pending_hide = self.active.take().map(|id| (id, prior));
         let mut effects = vec![Effect::Hide];
-        if let Some(target) = self.target.take().filter(|_| restore) {
+        if let Some(target) = prior.filter(|_| restore) {
             effects.push(Effect::Restore(target));
         }
         effects
@@ -137,5 +148,27 @@ mod tests {
         s.apply(Event::Open(None), now);
         assert!(s.apply(Event::Failed(Failure::Show(id)), now).is_empty());
         assert!(s.active().is_some());
+    }
+
+    #[test]
+    fn failed_hide_keeps_activation_and_restore_target_for_retry() {
+        let now = Duration::ZERO;
+        let mut s = Session::default();
+        let target = TargetId(17);
+        s.apply(Event::Open(Some(target)), now);
+        let id = s.active().unwrap();
+        s.apply(Event::Escape, now);
+        assert!(s.apply(Event::Failed(Failure::Hide), now).is_empty());
+        assert_eq!(s.active(), Some(id));
+        assert_eq!(
+            s.apply(Event::Pressed(None), now),
+            [Effect::Hide, Effect::Restore(target)]
+        );
+        s.apply(Event::Failed(Failure::Hide), now);
+        assert_eq!(s.apply(Event::Blur(id), now), [Effect::Hide]);
+        s.apply(Event::Open(None), now);
+        let next = s.active();
+        s.apply(Event::Failed(Failure::Hide), now);
+        assert_eq!(s.active(), next);
     }
 }
