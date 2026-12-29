@@ -114,6 +114,6 @@ mod tests {
 }
 
 #[cfg(target_os = "macos")]
-pub use macos::resident::{open_config, owns_login, set_login};
+pub use macos::resident::{ShortcutManager, open_config, owns_login, set_login};
 #[cfg(windows)]
 pub use windows::resident::{open_config, owns_login, set_login};

@@ -13,6 +13,8 @@ struct Keys {
     login: Rc<Cell<bool>>,
     deny_login: Rc<Cell<bool>>,
     deny_release: Rc<Cell<Option<Shortcut>>>,
+    loses_delivery: Rc<Cell<bool>>,
+    login_gate: Rc<RefCell<Option<async_channel::Receiver<()>>>>,
 }
 impl Keys {
     fn registered(&self, key: Shortcut) -> bool {
@@ -24,9 +26,22 @@ impl SettingsBackend for Keys {
         self.active.borrow_mut().insert(key)
     }
     fn release(&self, key: Shortcut) -> bool {
-        self.deny_release.get() != Some(key) && self.active.borrow_mut().remove(&key)
+        if self.deny_release.get() == Some(key) {
+            if self.loses_delivery.get() {
+                self.active.borrow_mut().remove(&key);
+            }
+            return false;
+        }
+        self.active.borrow_mut().remove(&key)
     }
-    fn login(&self, enable: bool) -> bool {
+    fn recover(&self, key: Shortcut) -> bool {
+        self.registered(key) || self.reserve(key)
+    }
+    async fn login(&self, enable: bool) -> bool {
+        let wait = self.login_gate.borrow().clone();
+        if let Some(wait) = wait {
+            wait.recv().await.unwrap();
+        }
         if self.deny_login.get() {
             return false;
         }
@@ -140,4 +155,59 @@ fn atomic_reload_retention() {
     session.apply(Event::Open(None), now);
     assert_eq!(session.query(), "");
     assert!(!session.navigate(Direction::Up));
+}
+
+#[test]
+fn failed_release_restores_delivery() {
+    let keys = Keys::default();
+    let mut runtime = Runtime::new(keys.clone());
+    let old = Config::default();
+    runtime.reload(old.clone()).unwrap();
+    let next = Config::parse("[general]\nhotkey='Ctrl+Alt+J'", Host::MacOS).unwrap();
+    keys.deny_release.set(Some(old.hotkey));
+    keys.loses_delivery.set(true);
+    assert!(runtime.reload(next.clone()).is_err());
+    assert_eq!(runtime.config(), &old);
+    assert!(
+        keys.registered(old.hotkey),
+        "failed release must restore event delivery"
+    );
+    assert!(!keys.registered(next.hotkey));
+    keys.deny_release.set(None);
+}
+
+#[test]
+fn login_apply_and_rollback_yield_with_ui_binding_intact() {
+    use std::{
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+    let keys = Keys::default();
+    let mut runtime = Runtime::new(keys.clone());
+    let old = Config::default();
+    runtime.reload(old.clone()).unwrap();
+    let next = Config::parse(
+        "[general]\nhotkey='Ctrl+Alt+J'\nlaunch_at_login=true",
+        Host::MacOS,
+    )
+    .unwrap();
+    let (resume, wait) = async_channel::bounded(1);
+    keys.login_gate.replace(Some(wait));
+    keys.deny_release.set(Some(old.hotkey));
+    {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut reload = pin!(runtime.reload_async(next.clone()));
+        assert!(reload.as_mut().poll(&mut cx).is_pending());
+        assert!(keys.registered(old.hotkey) && keys.registered(next.hotkey));
+        assert!(!keys.login.get());
+        resume.try_send(()).unwrap();
+        assert!(reload.as_mut().poll(&mut cx).is_pending());
+        assert!(keys.registered(old.hotkey) && !keys.registered(next.hotkey));
+        assert!(keys.login.get());
+        resume.try_send(()).unwrap();
+        assert!(matches!(reload.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
+    }
+    assert_eq!(runtime.config(), &old);
+    assert!(!keys.login.get());
+    keys.deny_release.set(None);
 }

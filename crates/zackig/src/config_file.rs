@@ -79,7 +79,10 @@ impl ConfigFile {
 pub trait SettingsBackend {
     fn reserve(&self, key: Shortcut) -> bool;
     fn release(&self, key: Shortcut) -> bool;
-    fn login(&self, enabled: bool) -> bool;
+    /// Called only if release reported failure. Return true only if
+    /// delivery for the original binding remains available or was restored.
+    fn recover(&self, key: Shortcut) -> bool;
+    fn login(&self, enabled: bool) -> impl Future<Output = bool>;
 }
 
 pub struct Runtime<B: SettingsBackend> {
@@ -106,13 +109,18 @@ impl<B: SettingsBackend> Runtime<B> {
         self.bound.then_some(self.config.hotkey)
     }
 
+    /// Blocking convenience for synchronous consumers. The shell uses reload_async.
     pub fn reload(&mut self, next: Config) -> Result<(), Diagnostic> {
+        gpui_kit::block_on(self.reload_async(next))
+    }
+
+    pub async fn reload_async(&mut self, next: Config) -> Result<(), Diagnostic> {
         let changed = self.binding() != Some(next.hotkey);
         let login_changed = self.config.launch_at_login != next.launch_at_login;
         if changed && !self.backend.reserve(next.hotkey) {
             return Err(next.shortcut_error);
         }
-        if login_changed && !self.backend.login(next.launch_at_login) {
+        if login_changed && !self.backend.login(next.launch_at_login).await {
             if changed && !self.backend.release(next.hotkey) {
                 return Err(Diagnostic::file(
                     "Shortcut rollback failed. Restart Zackig.",
@@ -121,9 +129,10 @@ impl<B: SettingsBackend> Runtime<B> {
             return Err(next.login_error);
         }
         if changed && self.bound && !self.backend.release(self.config.hotkey) {
+            self.bound = self.backend.recover(self.config.hotkey);
             let released = self.backend.release(next.hotkey);
-            let restored = !login_changed || self.backend.login(self.config.launch_at_login);
-            if !released || !restored {
+            let restored = !login_changed || self.backend.login(self.config.launch_at_login).await;
+            if !self.bound || !released || !restored {
                 return Err(Diagnostic::file("Rollback failed. Restart Zackig."));
             }
             return Err(Diagnostic::file("Cannot release previous shortcut."));
@@ -144,11 +153,47 @@ impl<B: SettingsBackend> Drop for Runtime<B> {
     }
 }
 
-use global_hotkey::{GlobalHotKeyManager, hotkey::HotKey};
+#[cfg(windows)]
+use global_hotkey::GlobalHotKeyManager;
+use global_hotkey::{GlobalHotKeyEvent, hotkey::HotKey};
+#[cfg(target_os = "macos")]
+use zackig_platform::ShortcutManager as GlobalHotKeyManager;
 
 pub(crate) struct NativeSettings {
-    pub manager: Option<GlobalHotKeyManager>,
-    pub manage_login: bool,
+    manager: Option<GlobalHotKeyManager>,
+    manage_login: bool,
+    executor: gpui_kit::BackgroundExecutor,
+}
+
+impl NativeSettings {
+    pub fn new(
+        tx: async_channel::Sender<GlobalHotKeyEvent>,
+        manage_login: bool,
+        executor: gpui_kit::BackgroundExecutor,
+    ) -> Self {
+        #[cfg(windows)]
+        let manager = {
+            GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
+                let _ = tx.try_send(event);
+            }));
+            GlobalHotKeyManager::new().ok()
+        };
+        #[cfg(target_os = "macos")]
+        let manager = GlobalHotKeyManager::new(move |id, down| {
+            use global_hotkey::HotKeyState;
+            let state = if down {
+                HotKeyState::Pressed
+            } else {
+                HotKeyState::Released
+            };
+            let _ = tx.try_send(GlobalHotKeyEvent { id, state });
+        });
+        Self {
+            manager,
+            manage_login,
+            executor,
+        }
+    }
 }
 
 pub(crate) fn native_key(key: Shortcut) -> HotKey {
@@ -157,16 +202,41 @@ pub(crate) fn native_key(key: Shortcut) -> HotKey {
 
 impl SettingsBackend for NativeSettings {
     fn reserve(&self, key: Shortcut) -> bool {
-        self.manager
-            .as_ref()
-            .is_some_and(|m| m.register(native_key(key)).is_ok())
+        let Some(manager) = &self.manager else {
+            return false;
+        };
+        #[cfg(windows)]
+        return manager.register(native_key(key)).is_ok();
+        #[cfg(target_os = "macos")]
+        return manager.register(key, native_key(key).id());
     }
     fn release(&self, key: Shortcut) -> bool {
-        self.manager
-            .as_ref()
-            .is_some_and(|m| m.unregister(native_key(key)).is_ok())
+        let Some(manager) = &self.manager else {
+            return false;
+        };
+        #[cfg(windows)]
+        return manager.unregister(native_key(key)).is_ok();
+        #[cfg(target_os = "macos")]
+        return manager.unregister(native_key(key).id());
     }
-    fn login(&self, enabled: bool) -> bool {
-        self.manage_login && zackig_platform::set_login(enabled).is_ok()
+    fn recover(&self, key: Shortcut) -> bool {
+        let Some(manager) = &self.manager else {
+            return false;
+        };
+        #[cfg(target_os = "macos")]
+        return manager.contains(native_key(key).id());
+        // global-hotkey on Windows retains event delivery on UnregisterHotKey failure.
+        #[cfg(windows)]
+        {
+            let _ = (manager, key);
+            true
+        }
+    }
+    async fn login(&self, enabled: bool) -> bool {
+        self.manage_login
+            && self
+                .executor
+                .spawn(async move { zackig_platform::set_login(enabled).is_ok() })
+                .await
     }
 }

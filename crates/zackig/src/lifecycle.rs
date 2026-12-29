@@ -2,7 +2,7 @@ use crate::{
     ConfigFile, Panel, Runtime,
     config_file::{NativeSettings, native_key},
 };
-use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use global_hotkey::HotKeyState;
 use gpui_kit::component::ThemeMode;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Bounds, Context, Entity, Subscription, Task, Window,
@@ -12,7 +12,7 @@ use std::{
     io,
     time::{Duration, Instant},
 };
-use zackig_core::{Appearance, Config, Diagnostic};
+use zackig_core::{Appearance, Diagnostic, Shortcut};
 use zackig_core::{Effect, Event, Failure};
 use zackig_platform::{Desktop, Instance, NativeDesktop};
 
@@ -36,12 +36,18 @@ pub fn start(
         focus: false,
         ..Default::default()
     };
-    gpui_kit::open_window(options, cx, move |window, cx| {
+    let (ready, installed) = async_channel::bounded(1);
+    let opened = gpui_kit::open_window(options, cx, move |window, cx| {
         cx.new(|cx| {
             let mut panel = Panel::new(window, cx);
-            panel.install(instance, file, window, cx);
+            panel.install(instance, file, ready, window, cx);
             panel
         })
+    });
+    cx.spawn(async move |_| {
+        let result = opened.await?;
+        installed.recv().await?;
+        Ok(result)
     })
 }
 
@@ -84,7 +90,8 @@ pub(crate) struct Lifecycle {
     start: Instant,
     desktop: NativeDesktop,
     area: Option<zackig_core::WorkArea>,
-    runtime: Runtime<NativeSettings>,
+    binding: Option<Shortcut>,
+    _reload: Task<()>,
     config_path: std::path::PathBuf,
     diagnostic: Option<Diagnostic>,
     _instance: Option<Instance>,
@@ -95,9 +102,7 @@ pub(crate) struct Lifecycle {
 
 impl Panel {
     pub fn shortcut_registered(&self) -> bool {
-        self.lifecycle
-            .as_ref()
-            .is_some_and(|l| l.runtime.binding().is_some())
+        self.lifecycle.as_ref().is_some_and(|l| l.binding.is_some())
     }
 
     pub fn config_error(&self) -> Option<&Diagnostic> {
@@ -120,23 +125,25 @@ impl Panel {
             .detach();
     }
 
-    fn reload(
+    fn publish_config(
         &mut self,
-        next: Result<Config, Diagnostic>,
+        runtime: &Runtime<NativeSettings>,
+        result: Result<(), Diagnostic>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(life) = &mut self.lifecycle else {
             return;
         };
-        let binding = life.runtime.binding();
-        match next.and_then(|config| life.runtime.reload(config)) {
+        let previous = life.binding;
+        life.binding = runtime.binding();
+        if previous != life.binding {
+            self.session.apply(Event::Released, life.start.elapsed());
+        }
+        match result {
             Ok(()) => {
                 life.diagnostic = None;
-                if binding != life.runtime.binding() {
-                    self.session.apply(Event::Released, life.start.elapsed());
-                }
-                let config = life.runtime.config();
+                let config = runtime.config();
                 let theme = match config.theme {
                     Appearance::System => None,
                     Appearance::Light => Some(ThemeMode::Light),
@@ -167,13 +174,11 @@ impl Panel {
         &mut self,
         instance: Instance,
         file: ConfigFile,
+        ready: async_channel::Sender<()>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let (tx, rx) = async_channel::unbounded();
-        GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
-            let _ = tx.try_send(event);
-        }));
         let (menu_tx, menu_rx) = async_channel::unbounded();
         let tray = tray(menu_tx)
             .map_err(|_| eprintln!("Cannot create Zackig menu."))
@@ -185,25 +190,76 @@ impl Panel {
                 (None, None)
             }
         };
-        let mut runtime = Runtime::new(NativeSettings {
-            manager: GlobalHotKeyManager::new().ok(),
-            manage_login: file.manage_login,
+        let mut runtime = Runtime::new(NativeSettings::new(
+            tx,
+            file.manage_login,
+            cx.background_executor().clone(),
+        ));
+        let config_path = file.path().to_owned();
+        // One foreground task owns the manager. While login work runs on
+        // the background executor, key dispatch keeps the previous binding.
+        let reload = cx.spawn_in(window, async move |panel, cx| {
+            let manage = file.manage_login;
+            if manage {
+                runtime.initial_login(
+                    cx.background_executor()
+                        .spawn(async { zackig_platform::owns_login() })
+                        .await,
+                );
+            }
+            let mut first = Some(ready);
+            loop {
+                let input = file.clone();
+                let next = cx
+                    .background_executor()
+                    .spawn(async move { input.read() })
+                    .await;
+                let result = match next {
+                    Ok(next) => runtime.reload_async(next).await,
+                    Err(error) => Err(error),
+                };
+                if panel
+                    .update_in(cx, |panel, window, cx| {
+                        panel.publish_config(&runtime, result, window, cx);
+                        if !panel.shortcut_registered() {
+                            panel.ensure_manual_recovery(window, cx);
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                if let Some(ready) = first.take() {
+                    let _ = ready.try_send(());
+                }
+                let Some(changes) = &changes else {
+                    // Retain the binding even if the directory cannot be watched.
+                    std::future::pending::<()>().await;
+                    break;
+                };
+                if changes.recv().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let _ = changes.try_recv();
+            }
         });
-        runtime.initial_login(file.manage_login && zackig_platform::owns_login());
         self.lifecycle = Some(Lifecycle {
             expiry: None,
             start: Instant::now(),
             desktop: NativeDesktop::new(window).expect("Expected a native GPUI window"),
-            runtime,
-            config_path: file.path().into(),
+            binding: None,
+            _reload: reload,
+            config_path,
             diagnostic: None,
-            _instance: None,
+            _instance: Some(instance),
             _tray: tray,
             _watch: watch,
             area: None,
             activation: None,
         });
-        self.reload(file.read(), window, cx);
         cx.on_app_quit(|panel, _| {
             panel.lifecycle.take();
             panel.session.apply(Event::Quit, Duration::ZERO);
@@ -211,28 +267,6 @@ impl Panel {
         })
         .detach();
 
-        if let Some(changes) = changes {
-            cx.spawn_in(window, async move |panel, cx| {
-                while changes.recv().await.is_ok() {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(120))
-                        .await;
-                    let _ = changes.try_recv();
-                    let file = file.clone();
-                    let next = cx
-                        .background_executor()
-                        .spawn(async move { file.read() })
-                        .await;
-                    if panel
-                        .update_in(cx, |panel, window, cx| panel.reload(next, window, cx))
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            })
-            .detach();
-        }
         cx.spawn_in(window, async move |panel, cx| {
             while let Ok(cmd) = menu_rx.recv().await {
                 if panel
@@ -253,11 +287,7 @@ impl Panel {
                 if panel
                     .update_in(cx, |panel, window, cx| {
                         let Some(life) = &panel.lifecycle else { return };
-                        if life
-                            .runtime
-                            .binding()
-                            .is_none_or(|k| native_key(k).id() != key.id)
-                        {
+                        if life.binding.is_none_or(|k| native_key(k).id() != key.id) {
                             return;
                         }
                         let event = match key.state {
@@ -273,10 +303,14 @@ impl Panel {
             }
         })
         .detach();
+    }
 
-        if self.shortcut_registered() {
-            self.lifecycle.as_mut().unwrap()._instance = Some(instance);
-        } else {
+    fn ensure_manual_recovery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(instance) = self
+            .lifecycle
+            .as_mut()
+            .and_then(|life| life._instance.take())
+        {
             self.dispatch(Event::Failed(Failure::Shortcut), window, cx);
             // A second launch requests a manual open. Watch the lock only
             // during shortcut failure and keep filesystem work off the UI.
