@@ -340,6 +340,19 @@ impl Panel {
         self.copy_handler = Some(Box::new(handler));
     }
 
+    pub fn selected_row(&self) -> Option<(usize, &Row)> {
+        let index = self.selected?;
+        Some((index, self.router.rows().get(index)?))
+    }
+
+    pub fn action_error(&self) -> Option<&ActionError> {
+        self.action_error.as_ref()
+    }
+
+    pub fn discovery(&self) -> Option<&zackig_platform::Discovery> {
+        Some(self.lifecycle.as_ref()?.desktop.discovery.as_ref())
+    }
+
     pub fn editor(&self) -> Entity<InputState> {
         self.input.clone()
     }

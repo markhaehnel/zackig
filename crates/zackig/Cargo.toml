@@ -46,3 +46,7 @@ harness = false
 [[test]]
 name = "action_witness"
 harness = false
+
+[[test]]
+name = "desktop"
+harness = false
