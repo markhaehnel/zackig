@@ -10,7 +10,10 @@ raw-window-handle = "0.6"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSWindow", "NSView", "libc", "NSResponder", "NSWorkspace", "NSRunningApplication"] }
+core-graphics = "0.24"
+core-foundation = "0.10"
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSGeometry", "NSArray", "NSEnumerator"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSWindow", "NSView", "libc", "NSResponder", "NSWorkspace", "NSRunningApplication", "NSScreen", "NSEvent", "objc2-core-foundation"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_System_RemoteDesktop"] }
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_System_RemoteDesktop", "Win32_Graphics_Gdi", "Win32_UI_HiDpi"] }

@@ -4,7 +4,7 @@ use std::{
     io,
     time::SystemTime,
 };
-use zackig_core::{Activation, Failure, TargetId};
+use zackig_core::{Activation, Display, Failure, TargetId, WorkArea};
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -17,6 +17,7 @@ pub use window::NativeDesktop;
 use windows::window;
 
 pub trait Desktop {
+    fn work_area(&self, mode: Display, prior: Option<TargetId>) -> WorkArea;
     fn foreground(&self) -> Option<TargetId>;
     fn show(&self, id: Activation) -> Result<(), Failure>;
     fn hide(&self) -> Result<(), Failure>;
@@ -44,6 +45,14 @@ impl<T> Targets<T> {
         self.generation.set(id);
         self.latest.replace(Some(target));
         TargetId(id)
+    }
+    fn lookup(&self, id: TargetId) -> Option<T>
+    where
+        T: Clone,
+    {
+        (self.generation.get() == id.0)
+            .then(|| self.latest.borrow().clone())
+            .flatten()
     }
     fn take(&self, id: TargetId) -> Option<T> {
         (self.generation.get() == id.0)
@@ -96,6 +105,8 @@ mod tests {
         let targets = Targets::new();
         let a = targets.capture(1);
         let b = targets.capture(2);
+        assert!(targets.lookup(a).is_none());
+        assert_eq!(targets.lookup(b), Some(2));
         assert!(targets.take(a).is_none());
         assert_eq!(targets.take(b), Some(2));
         assert!(targets.take(b).is_none());

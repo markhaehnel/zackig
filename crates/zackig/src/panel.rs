@@ -1,14 +1,21 @@
 use gpui_kit::{
-    Entity, Window,
+    Entity, ScrollHandle, Window,
     component::input::{Input, InputEvent, InputState},
+    component::{ActiveTheme, Theme, ThemeMode},
     div,
     prelude::*,
     px,
 };
 
-use zackig_core::{Direction, Session};
+use crate::result_row::{Row, fixtures};
+use zackig_core::{Direction, Display, FIELD_HEIGHT, Session};
 
 pub struct Panel {
+    pub(crate) display: Display,
+    theme: Option<ThemeMode>,
+    pub(crate) rows: Vec<Row>,
+    selected: usize,
+    scroll: ScrollHandle,
     pub(crate) lifecycle: Option<crate::lifecycle::Lifecycle>,
     pub(crate) input: Entity<InputState>,
     pub(crate) session: Session,
@@ -21,22 +28,63 @@ impl Panel {
         cx.subscribe(&input, |panel, field, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 panel.session.edit(field.read(cx).value().to_string());
+                panel.refresh_results();
                 cx.notify();
             }
         })
         .detach();
         input.update(cx, |field, cx| field.focus(window, cx));
+        Theme::sync_system_appearance(Some(window), cx);
+        cx.observe_window_appearance(window, |panel, window, cx| {
+            if panel.theme.is_none() {
+                Theme::sync_system_appearance(Some(window), cx);
+            }
+        })
+        .detach();
         Self {
+            display: Display::Primary,
+            theme: None,
+            rows: Vec::new(),
+            selected: 0,
+            scroll: ScrollHandle::new(),
             lifecycle: None,
             input,
             session: Session::default(),
         }
     }
 
-    pub(crate) fn sync_query(&self, window: &mut Window, cx: &mut Context<Self>) {
+    /// None follows the system. Display changes apply on the next activation.
+    pub fn configure_panel(
+        &mut self,
+        display: Display,
+        theme: Option<ThemeMode>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.display = display;
+        self.theme = theme;
+        match theme {
+            Some(mode) => Theme::change(mode, Some(window), cx),
+            None => Theme::sync_system_appearance(Some(window), cx),
+        }
+    }
+
+    fn refresh_results(&mut self) {
+        let old = self.rows.len();
+        self.rows = fixtures(self.session.query());
+        self.selected = 0;
+        self.scroll.scroll_to_item(0);
+        if old != self.rows.len() {
+            self.resize_results();
+        }
+    }
+
+    pub(crate) fn sync_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // set_value resets undo and suppresses Change, preserving the history cursor.
+        let query = self.query();
         self.input
-            .update(cx, |field, cx| field.set_value(self.query(), window, cx));
+            .update(cx, |field, cx| field.set_value(query, window, cx));
+        self.refresh_results();
         cx.notify();
     }
 
@@ -61,10 +109,20 @@ impl Render for Panel {
                             } else {
                                 Direction::Down
                             };
-                            if !panel.session.navigate(direction) {
+                            if panel.session.navigate(direction) {
+                                panel.sync_query(window, cx);
+                            } else if !panel.rows.is_empty() {
+                                panel.selected = match direction {
+                                    Direction::Up => panel.selected.saturating_sub(1),
+                                    Direction::Down => {
+                                        (panel.selected + 1).min(panel.rows.len() - 1)
+                                    }
+                                };
+                                panel.scroll.scroll_to_item(panel.selected);
+                                cx.notify();
+                            } else {
                                 return;
                             }
-                            panel.sync_query(window, cx);
                         }
                         "escape" => panel.dispatch(zackig_core::Event::Escape, window, cx),
                         "q" if (cfg!(target_os = "macos") && mods.platform)
@@ -79,15 +137,49 @@ impl Render for Panel {
                 }),
             )
             .size_full()
-            .flex_col()
-            .when(
-                self.lifecycle.is_some() && !self.shortcut_registered(),
-                |view| view.child("Shortcut unavailable. Launch Zackig again to reopen."),
-            )
             .flex()
-            .justify_center()
+            .flex_col()
+            .overflow_hidden()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
             .px(px(12.))
-            .child(Input::new(&self.input))
+            .child(
+                div()
+                    .h(px(FIELD_HEIGHT as f32))
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .when(
+                        self.lifecycle.is_some() && !self.shortcut_registered(),
+                        |view| {
+                            view.child(
+                                div()
+                                    .text_sm()
+                                    .child("Shortcut unavailable. Launch Zackig again to reopen."),
+                            )
+                        },
+                    )
+                    .child(Input::new(&self.input)),
+            )
+            .when(!self.rows.is_empty(), |view| {
+                view.child(
+                    div()
+                        .id("results")
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.scroll)
+                        .children(
+                            self.rows
+                                .iter()
+                                .enumerate()
+                                .map(|(i, row)| row.render(i == self.selected, cx)),
+                        ),
+                )
+            })
     }
 }
 
@@ -98,6 +190,49 @@ mod tests {
     use gpui_kit::base::Root;
     use std::time::Duration;
     use zackig_core::Event;
+
+    #[gpui::test]
+    fn classic_results_follow_input_and_selection(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut panel = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                let mut panel = Panel::new(window, cx);
+                panel.session.apply(Event::Open(None), Duration::ZERO);
+                panel
+            });
+            panel = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let panel = panel.unwrap();
+        cx.update(|window, cx| {
+            assert_eq!(cx.theme().mode, ThemeMode::from(window.appearance()));
+            for mode in [Some(ThemeMode::Dark), Some(ThemeMode::Light), None] {
+                panel.update(cx, |panel, cx| {
+                    panel.configure_panel(Display::Cursor, mode, window, cx)
+                });
+                assert_eq!(
+                    cx.theme().mode,
+                    mode.unwrap_or_else(|| window.appearance().into())
+                );
+            }
+        });
+        panel.read_with(cx, |panel, _| assert!(panel.rows.is_empty()));
+        cx.simulate_input("v");
+        for _ in 0..9 {
+            cx.simulate_keystrokes("down");
+        }
+        panel.read_with(cx, |panel, _| {
+            assert!(panel.rows.len() > 9);
+            assert_eq!(panel.selected, 9);
+            assert_eq!(panel.query(), "v");
+        });
+        cx.simulate_input("im");
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.selected, 0);
+            assert_eq!(panel.rows.len(), 1);
+        });
+    }
 
     #[gpui::test]
     fn history_updates_the_editor_until_a_real_edit(cx: &mut TestAppContext) {

@@ -46,6 +46,13 @@ fn main() {
 fn child() {
     let role = std::env::args().nth(1).unwrap();
     let resident = matches!(role.as_str(), "resident" | "conflict");
+    #[cfg(windows)]
+    if role == "conflict" {
+        // Wait until the foreground witness can grant this exact process.
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "start");
+    }
     let guard = resident.then(|| {
         Instance::acquire(&std::env::current_dir().unwrap())
             .unwrap()
@@ -84,9 +91,16 @@ fn child() {
                         "status" => println!("status {} {} {}", desktop.visible(), desktop.key(), match panel.read(cx).query().as_str() {
                             "" => "empty", "v" => "first", "vi" => "continued", "i" => "replaced", _ => "other",
                         }),
+                        "geometry" if resident => {
+                            native::check_size(window, if panel.read(cx).query().is_empty() {72} else {424});
+                            let area = desktop.work_area(zackig_core::Display::Primary, None);
+                            println!("sized {} {}", cx.displays().len(), area.scale);
+                        }
                         "activate" if !resident => { cx.activate(true); window.activate_window(); }
                         #[cfg(target_os = "macos")]
                         "raise" if !resident => native::raise(window),
+                        #[cfg(windows)]
+                        "click" if role == "conflict" => native::click(window),
                         "click" if !resident => native::click(window),
                         "toggle" => {
                             assert!(desktop.key());
@@ -94,9 +108,9 @@ fn child() {
                             println!("toggled");
                         }
                         #[cfg(windows)]
-                        "grant" if !resident => {
+                        grant if !resident && grant.starts_with("grant ") => {
                             assert!(desktop.key());
-                            let pid = std::env::args().nth(2).unwrap().parse().unwrap();
+                            let pid = grant[6..].parse().unwrap();
                             // SAFETY: the foreground witness grants only our disposable launcher.
                             unsafe { assert_ne!(windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid), 0); }
                             println!("granted");
@@ -115,11 +129,11 @@ struct Probe {
     replies: mpsc::Receiver<String>,
 }
 impl Probe {
-    fn spawn(role: &str, pid: u32, dir: &std::path::Path) -> Self {
+    fn spawn(role: &str, dir: &std::path::Path) -> Self {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .env("ZACKIG_FOCUS_CHILD", "1")
             .current_dir(dir)
-            .args([role, &pid.to_string()])
+            .arg(role)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -135,8 +149,8 @@ impl Probe {
         });
         Self { child, replies }
     }
-    fn ready(role: &str, pid: u32, dir: &std::path::Path) -> Self {
-        let p = Self::spawn(role, pid, dir);
+    fn ready(role: &str, dir: &std::path::Path) -> Self {
+        let p = Self::spawn(role, dir);
         assert_eq!(p.reply(), "ready");
         p
     }
@@ -161,11 +175,42 @@ impl Probe {
             thread::sleep(Duration::from_millis(25));
         }
     }
+    fn check_size(&mut self) {
+        self.send("geometry");
+        let reply = self.reply();
+        assert!(reply.starts_with("sized "));
+        println!("Client size passed (displays, scale): {}", &reply[6..]);
+    }
+    #[cfg(windows)]
+    fn grant(&mut self, pid: u32) {
+        self.expect(FRONT);
+        self.send(&format!("grant {pid}"));
+        assert_eq!(self.reply(), "granted");
+    }
     fn toggle(&mut self) {
         self.expect(FRONT);
         self.send("toggle");
         assert_eq!(self.reply(), "toggled");
         thread::sleep(Duration::from_millis(45));
+    }
+    #[cfg(windows)]
+    fn expect_manual_recovery(&mut self, witness: &mut Probe) {
+        // Foreground policy may deny the request. The actual panel must
+        // remain visible and accept a guarded user click.
+        self.expect("status true ");
+        self.check_size();
+        self.send("status");
+        if self.reply().starts_with("status true false") {
+            println!("Foreground denied, checking click recovery");
+            witness.expect(FRONT);
+            self.send("click");
+        }
+        self.expect(FRONT);
+        native::key(self.child.id(), V);
+        self.expect("status true true first");
+        native::key(self.child.id(), Escape);
+        self.expect(HIDDEN);
+        witness.expect(FRONT);
     }
     fn quit(&mut self, code: i32) {
         self.child.stdin.take();
@@ -195,23 +240,22 @@ fn exercise() {
     native::preflight();
     let profile = tempfile::tempdir().unwrap();
     let dir = profile.path();
-    let mut panel = Probe::ready("resident", 0, dir);
-    Probe::spawn("resident", 0, dir).quit(2);
+    let mut panel = Probe::ready("resident", dir);
+    Probe::spawn("resident", dir).quit(2);
     let pid = panel.child.id();
-    let mut b = Probe::ready("b", pid, dir);
-    let mut a = Probe::ready("a", pid, dir);
+    let mut b = Probe::ready("b", dir);
+    let mut a = Probe::ready("a", dir);
     a.send("activate");
     a.expect(FRONT);
     panel.expect(HIDDEN);
     #[cfg(windows)]
-    {
-        a.send("grant");
-        assert_eq!(a.reply(), "granted");
-    }
+    a.grant(pid);
     a.toggle();
     panel.expect(FRONT);
+    panel.check_size();
     native::key(pid, V);
     panel.expect("status true true first");
+    panel.check_size();
     native::key(pid, Escape);
     panel.expect(HIDDEN);
     a.expect(FRONT);
@@ -259,15 +303,39 @@ fn exercise() {
     panel.quit(0);
     let manager = GlobalHotKeyManager::new().unwrap();
     manager.register(chord()).unwrap();
-    let mut conflict = Probe::ready("conflict", 0, dir);
+    #[cfg(windows)]
+    let mut conflict = {
+        b.expect(FRONT);
+        let mut probe = Probe::spawn("conflict", dir);
+        b.grant(probe.child.id());
+        probe.send("start");
+        assert_eq!(probe.reply(), "ready");
+        probe
+    };
+    #[cfg(target_os = "macos")]
+    let mut conflict = Probe::ready("conflict", dir);
     println!("Checking first manual open");
     conflict.expect(FRONT);
+    conflict.check_size();
     native::key(conflict.child.id(), Escape);
     conflict.expect(HIDDEN);
     println!("Checking second manual open");
-    Probe::spawn("resident", 0, dir).quit(2);
+    Probe::spawn("resident", dir).quit(2);
+    #[cfg(target_os = "macos")]
     conflict.expect(FRONT);
+    #[cfg(windows)]
+    conflict.expect_manual_recovery(&mut b);
     conflict.quit(0);
+    #[cfg(windows)]
+    {
+        println!("Checking ungranted cold conflict");
+        b.expect(FRONT);
+        let mut ungranted = Probe::spawn("conflict", dir);
+        ungranted.send("start");
+        assert_eq!(ungranted.reply(), "ready");
+        ungranted.expect_manual_recovery(&mut b);
+        ungranted.quit(0);
+    }
     manager.unregister(chord()).unwrap();
     println!(
         "Passed first edit, replacement, Right, hidden expiry, Escape, toggle, outside click, three repeats, duplicate rejection, unregistration and conflict recovery"
@@ -331,6 +399,12 @@ mod native {
         }
     }
 
+    pub fn check_size(window: &gpui_kit::Window, height: i32) {
+        let w = witness(window);
+        let size = w.contentView().unwrap().bounds().size;
+        assert_eq!((size.width, size.height), (600., height as f64));
+    }
+
     pub fn raise(window: &gpui_kit::Window) {
         let w = witness(window);
         w.setLevel(3);
@@ -374,6 +448,27 @@ mod native {
         Foundation::{HWND, POINT, RECT},
         UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     };
+
+    pub fn check_size(window: &gpui_kit::Window, height: i32) {
+        let RawWindowHandle::Win32(raw) = HasWindowHandle::window_handle(window).unwrap().as_raw()
+        else {
+            unreachable!()
+        };
+        let hwnd = raw.hwnd.get() as HWND;
+        // SAFETY: GPUI owns this live window on the current thread.
+        unsafe {
+            let mut r = RECT::default();
+            assert_ne!(GetClientRect(hwnd, &mut r), 0);
+            let scale = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd) as f64 / 96.;
+            assert_eq!(
+                (r.right, r.bottom),
+                (
+                    (600. * scale).round() as i32,
+                    (height as f64 * scale).round() as i32
+                )
+            );
+        }
+    }
 
     fn foreground(pid: u32) -> HWND {
         // SAFETY: only query the foreground handle and verify its process.

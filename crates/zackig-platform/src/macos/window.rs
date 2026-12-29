@@ -26,7 +26,7 @@ pub(crate) fn session_id() -> io::Result<u32> {
 }
 
 pub struct NativeDesktop {
-    window: Retained<NSWindow>,
+    pub(super) window: Retained<NSWindow>,
     app: Retained<NSApplication>,
     targets: Targets<Retained<NSRunningApplication>>,
 }
@@ -49,6 +49,14 @@ impl NativeDesktop {
 }
 
 impl Desktop for NativeDesktop {
+    fn work_area(
+        &self,
+        mode: zackig_core::Display,
+        prior: Option<TargetId>,
+    ) -> zackig_core::WorkArea {
+        super::display::resolve(mode, || prior.and_then(|id| self.targets.lookup(id)))
+    }
+
     fn foreground(&self) -> Option<TargetId> {
         let front = NSWorkspace::sharedWorkspace().frontmostApplication()?;
         (front.processIdentifier() != std::process::id() as i32)

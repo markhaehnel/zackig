@@ -16,10 +16,16 @@ pub fn start(
     instance: Instance,
     shortcut: HotKey,
 ) -> Task<gpui_kit::Result<(AnyWindowHandle, Entity<Panel>)>> {
+    #[cfg(target_os = "macos")]
+    cx.set_activation_policy(gpui_kit::ActivationPolicy::Accessory);
     let bounds = Bounds::centered(None, size(px(600.), px(72.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: None,
+        is_movable: false,
+        is_minimizable: false,
+        #[cfg(windows)]
+        kind: gpui_kit::WindowKind::PopUp,
         is_resizable: false,
         show: false,
         focus: false,
@@ -64,6 +70,7 @@ pub(crate) struct Lifecycle {
     expiry: Option<Task<()>>,
     start: Instant,
     desktop: NativeDesktop,
+    area: Option<zackig_core::WorkArea>,
     binding: Option<Binding>,
     activation: Option<Subscription>,
 }
@@ -89,6 +96,7 @@ impl Panel {
             start: Instant::now(),
             desktop: NativeDesktop::new(window).expect("Expected a native GPUI window"),
             binding,
+            area: None,
             activation: None,
         });
         cx.on_app_quit(|panel, _| {
@@ -165,6 +173,7 @@ impl Panel {
         let Some(life) = &self.lifecycle else { return };
         let target = life.capture(&self.session);
         self.dispatch(Event::Open(target), window, cx);
+        #[cfg(target_os = "macos")]
         cx.activate(true);
     }
 
@@ -178,6 +187,10 @@ impl Panel {
             event,
             Event::Escape | Event::Pressed(_) | Event::Completed { restore: true }
         ) && life.desktop.key();
+        let prior = match event {
+            Event::Pressed(target) | Event::Open(target) => target,
+            _ => None,
+        };
         let effects = self.session.apply(event, life.start.elapsed());
         for effect in effects {
             let Some(life) = &mut self.lifecycle else {
@@ -211,6 +224,11 @@ impl Panel {
                 }
                 Effect::Show(id) => {
                     life.expiry = None;
+                    life.area = Some(life.desktop.work_area(self.display, prior));
+                    if !life.place(self.rows.len()) {
+                        self.dispatch(Event::Failed(Failure::Show(id)), window, cx);
+                        break;
+                    }
                     self.input.update(cx, |field, cx| field.focus(window, cx));
                     life.activation =
                         Some(cx.observe_window_activation(window, move |panel, w, cx| {
@@ -222,7 +240,13 @@ impl Panel {
                         }));
                     life.desktop.show(id)
                 }
-                Effect::Hide => finish_hide(&mut life.activation, life.desktop.hide()),
+                Effect::Hide => {
+                    let result = finish_hide(&mut life.activation, life.desktop.hide());
+                    if result.is_ok() {
+                        life.area = None;
+                    }
+                    result
+                }
                 Effect::Restore(target) if may_restore => life.desktop.restore(target),
                 Effect::Restore(_) => Ok(()),
             };
@@ -236,7 +260,25 @@ impl Panel {
     }
 }
 
+impl Panel {
+    pub(crate) fn resize_results(&self) {
+        if let Some(life) = &self.lifecycle
+            && life.area.is_some()
+            && !life.place(self.rows.len())
+        {
+            eprintln!("Cannot resize launcher");
+        }
+    }
+}
+
 impl Lifecycle {
+    fn place(&self, count: usize) -> bool {
+        self.area.is_some_and(|area| {
+            self.desktop
+                .place(zackig_core::layout(area, count), area.scale)
+        })
+    }
+
     fn capture(&self, session: &zackig_core::Session) -> Option<zackig_core::TargetId> {
         if session.active().is_some() {
             None

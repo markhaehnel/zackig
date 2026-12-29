@@ -15,7 +15,7 @@ pub(crate) fn session_id() -> io::Result<u32> {
     Ok(id)
 }
 
-fn owner(window: HWND) -> u32 {
+pub(super) fn owner(window: HWND) -> u32 {
     let mut pid = 0;
     // SAFETY: invalid and destroyed handles return zero.
     unsafe {
@@ -25,7 +25,7 @@ fn owner(window: HWND) -> u32 {
 }
 
 pub struct NativeDesktop {
-    window: HWND,
+    pub(super) window: HWND,
     targets: Targets<(HWND, u32)>,
 }
 
@@ -43,6 +43,14 @@ impl NativeDesktop {
 }
 
 impl Desktop for NativeDesktop {
+    fn work_area(
+        &self,
+        mode: zackig_core::Display,
+        prior: Option<TargetId>,
+    ) -> zackig_core::WorkArea {
+        super::display::resolve(mode, || prior.and_then(|id| self.targets.lookup(id)))
+    }
+
     fn foreground(&self) -> Option<TargetId> {
         // SAFETY: querying the current desktop on GPUI's event thread.
         let window = unsafe { GetForegroundWindow() };
@@ -53,9 +61,11 @@ impl Desktop for NativeDesktop {
     fn show(&self, id: Activation) -> Result<(), Failure> {
         // SAFETY: this is GPUI's retained window on its owner thread.
         unsafe {
-            ShowWindow(self.window, SW_SHOW);
-            if !self.key() && SetForegroundWindow(self.window) == 0 {
-                return Err(Failure::Show(id));
+            // Foreground policy can deny a manual launch. Leave a visible,
+            // clickable panel, without retries or overriding the foreground lock.
+            ShowWindow(self.window, SW_SHOWNA);
+            if !self.key() {
+                SetForegroundWindow(self.window);
             }
         }
         self.visible().then_some(()).ok_or(Failure::Show(id))
