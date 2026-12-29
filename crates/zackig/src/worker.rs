@@ -4,12 +4,14 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use zackig_calc::{EvalContext, FormatOptions, Outcome, format_value};
-use zackig_core::QueryId;
+use zackig_calc::{BoundOperand, EvalContext, FormatOptions, Outcome, Value, format_value};
+use zackig_core::{QueryId, Session};
 
 struct Job {
     id: QueryId,
     input: String,
+    ans: Option<Value>,
+    prefix: Option<BoundOperand>,
     options: Arc<FormatOptions>,
     cancelled: Arc<AtomicBool>,
 }
@@ -37,6 +39,8 @@ impl Worker {
                     .spawn(async move {
                         // Resolving the current local zone may read system files.
                         let context = EvalContext {
+                            ans: job.ans,
+                            prefix: job.prefix,
                             precision: job.options.precision,
                             cancelled: job.cancelled,
                             ..Default::default()
@@ -64,8 +68,9 @@ impl Worker {
         }
     }
 
-    pub fn submit(&mut self, id: QueryId, input: &str, options: Arc<FormatOptions>) {
+    pub fn submit(&mut self, id: QueryId, session: &Session, options: Arc<FormatOptions>) {
         self.cancel();
+        let input = session.query();
         if input.is_empty() {
             return;
         }
@@ -74,6 +79,8 @@ impl Worker {
         let _ = self.sender.force_send(Job {
             id,
             input: input.into(),
+            ans: session.ans().cloned(),
+            prefix: session.prefix().cloned(),
             options,
             cancelled,
         });

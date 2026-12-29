@@ -17,8 +17,18 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+/// The original editor text protects bytes 0..text.len(). A range
+/// alone cannot detect an accidentally mismatched worker snapshot.
+#[derive(Debug, Clone)]
+pub struct BoundOperand {
+    pub text: String,
+    pub value: Value,
+}
+
 #[derive(Debug, Clone)]
 pub struct EvalContext {
+    pub ans: Option<Value>,
+    pub prefix: Option<BoundOperand>,
     pub precision: u8,
     pub now: jiff::Zoned,
     pub cities: Cities,
@@ -28,6 +38,8 @@ pub struct EvalContext {
 impl Default for EvalContext {
     fn default() -> Self {
         Self {
+            ans: None,
+            prefix: None,
             precision: 10,
             now: jiff::Zoned::now(),
             cities: zones::CITIES,
@@ -93,12 +105,35 @@ pub fn evaluate(input: &str, ctx: &EvalContext) -> Outcome {
     }
     ctx.check()
         .and_then(|_| {
-            let input = input.trim();
-            if parser::starts_time(input) {
-                time::evaluate(input, ctx)
+            let mut input = input;
+            let prefix = ctx
+                .prefix
+                .as_ref()
+                .filter(|p| !p.text.is_empty() && input.starts_with(&p.text));
+            if let Some(p) = prefix {
+                input = input[p.text.len()..].trim();
+                if p.value.is_temporal() {
+                    return time::resume(p.value.clone(), input, ctx);
+                }
             } else {
-                eval::run(parser::parse(lexer::lex(input)?)?, ctx)
+                input = input.trim();
+                if parser::starts_time(input) {
+                    return time::evaluate(input, ctx);
+                }
+                if let Some(ans) = ctx.ans.as_ref().filter(|v| v.is_temporal())
+                    && input
+                        .get(..3)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("ans"))
+                    && !input[3..].starts_with(|c: char| c.is_ascii_alphanumeric())
+                {
+                    return time::resume(ans.clone(), input[3..].trim(), ctx);
+                }
             }
+            let mut tokens = lexer::lex(input)?;
+            if prefix.is_some() {
+                tokens.insert(0, lexer::Token::Bound);
+            }
+            eval::run(parser::parse(tokens, ctx)?, ctx)
         })
         .map(Outcome::Value)
         .unwrap_or_else(|outcome| outcome)

@@ -4,6 +4,7 @@ use dashu_ratio::RBig;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Token<'a> {
+    Bound,
     Literal(&'a str),
     Word(&'a str),
     Symbol(char),

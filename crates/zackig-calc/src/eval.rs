@@ -4,6 +4,13 @@ use crate::{
 };
 
 impl Value {
+    pub(crate) fn is_temporal(&self) -> bool {
+        matches!(
+            self,
+            Self::Clock(_) | Self::Date(_) | Self::Zoned(_) | Self::Duration(_)
+        )
+    }
+
     fn scalar(self) -> Result<Number, CalcError> {
         match self {
             Value::Scalar(n) => Ok(n),
@@ -73,6 +80,7 @@ pub(crate) fn run(program: Vec<Instruction>, ctx: &EvalContext) -> Result<Value,
     for instruction in program {
         ctx.check()?;
         let operand = match instruction {
+            Instruction::Recall(reference) => Operand::new(reference.resolve(ctx)?.clone()),
             Instruction::Push(x) => Operand::new(Value::Scalar(Number::Exact(x))),
             Instruction::Attach(unit) => {
                 let x = stack.pop().ok_or(CalcError::Syntax)?.value.scalar()?;

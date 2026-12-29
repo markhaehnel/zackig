@@ -1,5 +1,6 @@
-use crate::{Direction, History};
+use crate::{Direction, History, QueryId};
 use std::time::Duration;
+use zackig_calc::{BoundOperand, Value};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Activation(pub u64);
@@ -26,6 +27,7 @@ pub enum Event {
     Failed(Failure),
     Completed { restore: bool },
     Launched(Activation),
+    Revealed(Activation),
     Expire(Activation),
     Quit,
 }
@@ -40,7 +42,15 @@ pub enum Effect {
     ExpireAt(Activation, Duration),
 }
 
+pub enum Confirmation {
+    Copy,
+    Tab(String),
+}
+
 pub struct Session {
+    pub(crate) revision: Option<QueryId>,
+    ans: Option<Value>,
+    prefix: Option<BoundOperand>,
     query: String,
     history: History,
     timeout: Duration,
@@ -61,6 +71,9 @@ impl Default for Session {
 impl Session {
     pub fn new(timeout: Duration, history_size: usize) -> Self {
         Self {
+            revision: None,
+            ans: None,
+            prefix: None,
             query: String::new(),
             history: History::new(history_size),
             timeout,
@@ -88,8 +101,47 @@ impl Session {
     }
 
     pub fn edit(&mut self, query: String) {
+        self.edit_from(0, query);
+    }
+
+    /// The earliest changed byte is significant even on identical replacement.
+    pub fn edit_from(&mut self, start: usize, query: String) {
+        self.revision = None;
+        if self
+            .prefix
+            .as_ref()
+            .is_some_and(|p| start < p.text.len() || !query.starts_with(&p.text))
+        {
+            self.prefix = None;
+        }
         self.history.exit();
         self.query = query;
+    }
+
+    pub fn ans(&self) -> Option<&Value> {
+        self.ans.as_ref()
+    }
+
+    pub fn prefix(&self) -> Option<&BoundOperand> {
+        self.prefix.as_ref()
+    }
+
+    /// Copy is confirmed only after a successful transfer. Its completion
+    /// event handles history, dismissal and focus in the usual effect order.
+    pub fn confirm(&mut self, id: QueryId, value: Value, mode: Confirmation) -> bool {
+        if self.active != Some(id.activation) || self.revision != Some(id) {
+            return false;
+        }
+        self.revision = None;
+        if let Confirmation::Tab(text) = mode {
+            self.edit(text.clone());
+            self.prefix = Some(BoundOperand {
+                text,
+                value: value.clone(),
+            });
+        }
+        self.ans = Some(value);
+        true
     }
 
     pub fn query(&self) -> &str {
@@ -103,6 +155,8 @@ impl Session {
         let Some(query) = self.history.step(direction) else {
             return false;
         };
+        self.revision = None;
+        self.prefix = None;
         query.clone_into(&mut self.query);
         true
     }
@@ -126,15 +180,28 @@ impl Session {
             Event::Quit => *self = Self::default(),
             // The destination may take focus before the worker gets its
             // launch receipt. Complete that draft without hiding twice.
+            Event::Revealed(id)
+                if self.active == Some(id) || self.expiry.is_some_and(|(owner, _)| id == owner) =>
+            {
+                self.edit(String::new());
+                self.expiry = None;
+                let mut effects = vec![Effect::SyncQuery];
+                if self.active.is_some() {
+                    effects.extend(self.dismiss(false, now));
+                }
+                return effects;
+            }
             Event::Launched(id) if self.active == Some(id) => {
                 return self.apply(Event::Completed { restore: false }, now);
             }
             Event::Launched(id) if self.expiry.is_some_and(|(owner, _)| id == owner) => {
                 self.expiry = None;
+                self.prefix = None;
                 self.history.record(std::mem::take(&mut self.query));
                 return vec![Effect::SyncQuery];
             }
             Event::Completed { restore } if self.active.is_some() => {
+                self.prefix = None;
                 self.history.record(std::mem::take(&mut self.query));
                 let mut effects = vec![Effect::SyncQuery];
                 effects.extend(self.dismiss(restore, now));
@@ -146,7 +213,7 @@ impl Session {
                     .is_some_and(|(owner, at)| id == owner && now >= at) =>
             {
                 self.expiry = None;
-                self.query.clear();
+                self.edit(String::new());
                 return vec![Effect::SyncQuery];
             }
             Event::Pressed(_) if self.pressed => return vec![],
@@ -177,7 +244,7 @@ impl Session {
         self.history.exit();
         match self.expiry.take() {
             Some((_, at)) if now >= at => {
-                self.query.clear();
+                self.edit(String::new());
                 vec![Effect::SyncQuery, Effect::Show(id)]
             }
             Some(_) => vec![Effect::SelectAll, Effect::Show(id)],
@@ -186,6 +253,7 @@ impl Session {
     }
 
     fn dismiss(&mut self, restore: bool, now: Duration) -> Vec<Effect> {
+        self.revision = None;
         let prior = self.target.take();
         self.pending_hide = self.active.take().map(|id| (id, prior));
         let mut effects = vec![Effect::Hide];

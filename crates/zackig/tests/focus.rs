@@ -22,6 +22,8 @@ enum Key {
     V,
     I,
     Right,
+    Tab,
+    Enter,
 }
 use Key::*;
 
@@ -84,9 +86,17 @@ fn child() {
         });
         cx.spawn(async move |cx| {
             let (handle, panel) = task.await.unwrap();
+            let copies = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
             cx.update(|cx| handle.update(cx, |_, _, cx| {
                 if resident {
-                    panel.update(cx, |panel, cx| panel.set_catalog(fixtures::catalog(), cx));
+                    let copies = copies.clone();
+                    panel.update(cx, |panel, cx| {
+                        panel.set_copy_handler(move |text| {
+                            copies.borrow_mut().push(text.to_owned());
+                            Ok(())
+                        });
+                        panel.set_catalog(fixtures::catalog(), cx);
+                    });
                 }
                 assert_eq!(panel.read(cx).shortcut_registered(), role == "resident", "Unexpected test shortcut registration");
                 println!("ready");
@@ -96,8 +106,34 @@ fn child() {
                     let desktop = NativeDesktop::new(window).unwrap();
                     match cmd.as_str() {
                         "status" => println!("status {} {} {}", desktop.visible(), desktop.key(), match panel.read(cx).query().as_str() {
-                            "" => "empty", "v" => "first", "vi" => "continued", "i" => "replaced", _ => "other",
+                            "" => "empty", "v" => "first", "vi" => "continued", "i" => "replaced",
+                            "1 / 3" => "third",
+                            "0,3333333333" if panel.read(cx).editor().read(cx).selected_range() == (12..12) => "rounded-end",
+                            "0,3333333333" => "rounded-selected", "0,3333333333 * 3" => "triple",
+                            "12,5 kg" => "decimal", "12,5 kg+" => "incomplete", "ans / 2" => "answer", _ => "other",
                         }),
+                        "third" | "triple" | "decimal" | "incomplete" | "answer" if resident => {
+                            assert!(desktop.key());
+                            // One atomic selection replacement, using a local paste
+                            // payload so this process never touches a system clipboard.
+                            let text = match cmd.as_str() {
+                                "third" => "1 / 3",
+                                "triple" => " * 3",
+                                "decimal" => "12,5 kg",
+                                "incomplete" => "+",
+                                "answer" => "ans / 2",
+                                _ => unreachable!(),
+                            };
+                            panel.read(cx).editor().update(cx, |field,cx| field.replace(text,window,cx));
+                        }
+                        "formatted" if resident => {
+                            assert!(desktop.key());
+                            window.dispatch_keystroke(gpui_kit::Keystroke::parse("shift-enter").unwrap(), cx);
+                        }
+                        "copies" if resident => {
+                            assert!(copies.borrow().iter().map(String::as_str).eq(["1","12,5 kg","6,25"]));
+                            println!("copies verified");
+                        }
                         "settings" if resident => {
                             let panel=panel.read(cx);
                             println!("settings {:?} {:?} {} {}",cx.theme().mode,panel.display(),panel.shortcut_registered(),panel.config_error().map_or(0,|e|e.line));
@@ -261,6 +297,58 @@ impl Drop for Probe {
 const FRONT: &str = "status true true";
 const HIDDEN: &str = "status false false";
 
+fn calculator(panel: &mut Probe, witness: &mut Probe) {
+    let pid = panel.child.id();
+    let paste = |panel: &mut Probe, label: &str| {
+        panel.send(label);
+        panel.expect(&format!("{FRONT} {label}"));
+        // Allow a frame for the asynchronous preview and its key handlers.
+        thread::sleep(Duration::from_millis(180));
+    };
+    paste(panel, "third");
+    native::key(pid, Tab);
+    panel.expect("status true true rounded-end");
+    native::key(pid, Escape);
+    panel.expect(HIDDEN);
+    witness.expect(FRONT);
+    witness.toggle();
+    panel.expect("status true true rounded-selected");
+    native::key(pid, Right);
+    panel.expect("status true true rounded-end");
+    paste(panel, "triple");
+    native::key(pid, Enter);
+    panel.expect("status false false empty");
+    witness.expect(FRONT);
+    witness.toggle();
+    panel.expect("status true true empty");
+    paste(panel, "decimal");
+    panel.send("incomplete");
+    panel.expect("status true true incomplete");
+    native::key(pid, Enter);
+    thread::sleep(Duration::from_millis(150));
+    panel.expect("status true true incomplete");
+    native::key(pid, Escape);
+    panel.expect(HIDDEN);
+    witness.expect(FRONT);
+    witness.toggle();
+    panel.expect("status true true incomplete");
+    paste(panel, "decimal");
+    panel.send("formatted");
+    panel.expect("status false false empty");
+    witness.expect(FRONT);
+    witness.toggle();
+    panel.expect("status true true empty");
+    paste(panel, "answer");
+    native::key(pid, Enter);
+    panel.expect("status false false empty");
+    witness.expect(FRONT);
+    panel.send("copies");
+    assert_eq!(panel.reply(), "copies verified");
+    println!(
+        "Passed calculator Tab, Right, selection replacement, localized paste payloads, stale rejection, both copy modes, ans and focus restoration with isolated clipboard"
+    );
+}
+
 fn exercise() {
     #[cfg(target_os = "macos")]
     native::preflight();
@@ -268,7 +356,7 @@ fn exercise() {
     let dir = profile.path();
     let replace = |key, theme, display| {
         let tmp = dir.join("replacement.toml");
-        std::fs::write(&tmp,format!("[general]\nhotkey='Ctrl+Alt+Shift+{key}'\n[appearance]\ntheme='{theme}'\n[window]\ndisplay='{display}'")).unwrap();
+        std::fs::write(&tmp,format!("[general]\nhotkey='Ctrl+Alt+Shift+{key}'\n[appearance]\ntheme='{theme}'\n[window]\ndisplay='{display}'\n[calculator]\noutput_locale='de-DE'\nclipboard_locale='de-DE'")).unwrap();
         std::fs::rename(tmp, dir.join("config.toml")).unwrap();
     };
     replace("J", "light", "primary");
@@ -286,6 +374,11 @@ fn exercise() {
     a.toggle();
     panel.expect(FRONT);
     panel.check_size();
+    if std::env::args().any(|arg| arg == "calculator") {
+        calculator(&mut panel, &mut a);
+        panel.quit(0);
+        return;
+    }
     native::key(pid, V);
     panel.expect("status true true first");
     panel.check_size();
@@ -454,6 +547,8 @@ mod native {
                     super::V => 9,
                     super::I => 34,
                     super::Right => 124,
+                    super::Tab => 48,
+                    super::Enter => 36,
                 },
                 down,
             )
@@ -577,6 +672,8 @@ mod native {
             super::V => VK_V,
             super::I => VK_I,
             super::Right => VK_RIGHT,
+            super::Tab => VK_TAB,
+            super::Enter => VK_RETURN,
         };
         // SAFETY: address the verified launcher directly. No global typing.
         unsafe {

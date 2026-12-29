@@ -1,14 +1,14 @@
 use crate::worker::Worker;
 use gpui_kit::{
     Entity, ScrollHandle, Window,
-    component::input::{Input, InputEvent, InputState},
+    component::input::{Input, InputEditsEvent, InputState},
     component::{ActiveTheme, Theme, ThemeMode},
     div,
     prelude::*,
     px,
 };
 use zackig_calc::{FormatOptions, Formats};
-use zackig_core::CopyMode;
+use zackig_core::{Confirmation, CopyMode};
 use zackig_platform::Desktop;
 
 use std::{
@@ -64,7 +64,10 @@ enum Selection {
     Preview,
 }
 
+type CopyHandler = Box<dyn Fn(&str) -> Result<(), zackig_platform::ClipboardError>>;
+
 pub struct Panel {
+    copy_handler: Option<CopyHandler>,
     pub(crate) display: Display,
     theme: Option<ThemeMode>,
     pub(crate) router: Router,
@@ -89,11 +92,24 @@ pub struct Panel {
 
 impl Panel {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // GPUI dispatches bound actions before raw key capture. Suppress
+        // Root's Tab navigation and Input's Enter actions just in this field.
+        cx.bind_keys(
+            ["tab", "enter", "shift-enter"].map(|key| {
+                gpui_kit::KeyBinding::new(key, gpui_kit::NoAction, Some("Zackig > Input"))
+            }),
+        );
         let input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search apps or calculate"));
-        cx.subscribe(&input, |panel, field, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                panel.session.edit(field.read(cx).value().to_string());
+        cx.subscribe(&input, |panel, _, event: &InputEditsEvent, cx| {
+            if let Some((_, text)) = event.edits().last() {
+                let start = event
+                    .edits()
+                    .iter()
+                    .map(|(edit, _)| edit.start_byte)
+                    .min()
+                    .unwrap();
+                panel.session.edit_from(start, text.to_string());
                 panel.refresh_results();
                 cx.notify();
             }
@@ -110,6 +126,7 @@ impl Panel {
         let config = Config::default();
         let locales = locales(&config);
         Self {
+            copy_handler: None,
             display: Display::Primary,
             theme: None,
             router: Router::new(Activation(0)),
@@ -177,10 +194,9 @@ impl Panel {
         let preview = selected.is_some() && previous.is_none();
         if reevaluate && self.router.current().is_some() {
             self.pending = None;
-            let input = self.session.query();
             self.formats = None;
-            let id = self.router.begin(input);
-            self.worker.submit(id, input, self.options.clone());
+            let id = self.router.begin_session(&mut self.session);
+            self.worker.submit(id, &self.session, self.options.clone());
         }
         self.router.refresh_apps(&self.index.search, unix_seconds());
         if let Some(id) = previous {
@@ -233,10 +249,9 @@ impl Panel {
         if self.router.activation() != activation {
             self.router = Router::new(activation);
         }
-        let query = self.session.query();
         self.formats = None;
-        let id = self.router.begin(query);
-        self.worker.submit(id, query, self.options.clone());
+        let id = self.router.begin_session(&mut self.session);
+        self.worker.submit(id, &self.session, self.options.clone());
         self.router.refresh_apps(&self.index.search, unix_seconds());
         self.selected = Some(0);
         self.selection = Selection::Automatic;
@@ -312,6 +327,45 @@ impl Panel {
         direct_index(digit, first..first + 1 + visible.count())
     }
 
+    /// The isolated desktop harness supplies a process-local clipboard.
+    pub fn set_copy_handler(
+        &mut self,
+        handler: impl Fn(&str) -> Result<(), zackig_platform::ClipboardError> + 'static,
+    ) {
+        self.copy_handler = Some(Box::new(handler));
+    }
+
+    pub fn editor(&self) -> Entity<InputState> {
+        self.input.clone()
+    }
+
+    fn continue_result(
+        &mut self,
+        id: QueryId,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending.is_some()
+            || self
+                .lifecycle
+                .as_ref()
+                .is_some_and(|life| !life.desktop.key())
+        {
+            return;
+        }
+        if let (Some(Row::Calculation(value)), Some(formats)) =
+            (self.router.row(id, index), &self.formats)
+            && self.session.confirm(
+                id,
+                value.clone(),
+                Confirmation::Tab(formats.display.clone()),
+            )
+        {
+            self.sync_query(window, cx);
+        }
+    }
+
     fn perform(
         &mut self,
         id: QueryId,
@@ -335,14 +389,27 @@ impl Panel {
             return;
         };
         if let Some(mode) = CopyMode::for_row(row, mods) {
-            let (Some(formats), Some(life)) = (&self.formats, &self.lifecycle) else {
+            let (Some(formats), Row::Calculation(value)) = (&self.formats, row) else {
                 return;
             };
-            if !life.desktop.key() {
+            if self
+                .lifecycle
+                .as_ref()
+                .is_some_and(|life| !life.desktop.key())
+            {
                 return;
             }
-            match mode.transfer(formats, |text| life.desktop.copy(text)) {
-                Ok(event) => self.dispatch(event, window, cx),
+            let transfer = match (&self.copy_handler, &self.lifecycle) {
+                (Some(copy), _) => mode.transfer(formats, copy),
+                (_, Some(life)) => mode.transfer(formats, |text| life.desktop.copy(text)),
+                _ => return,
+            };
+            match transfer {
+                Ok(event) => {
+                    if self.session.confirm(id, value.clone(), Confirmation::Copy) {
+                        self.dispatch(event, window, cx);
+                    }
+                }
                 Err(error) => {
                     self.action_error = Some(error);
                     cx.notify();
@@ -357,6 +424,8 @@ impl Panel {
             return;
         };
         let precision = self.options.precision;
+        let ans = self.session.ans().cloned();
+        let prefix = self.session.prefix().cloned();
         let (Ok(request), Some(life)) = (request, self.lifecycle.as_ref()) else {
             self.action_error = Some(ActionError::Unavailable);
             cx.notify();
@@ -388,6 +457,8 @@ impl Panel {
                     });
                     let app_query = result.as_ref().ok().and_then(|_| {
                         query.app_query(&zackig_calc::EvalContext {
+                            ans,
+                            prefix,
                             precision,
                             ..Default::default()
                         })
@@ -407,7 +478,12 @@ impl Panel {
                         .finish_launch(app_query.as_deref(), result, unix_seconds());
                 match outcome {
                     Ok(()) => {
-                        panel.dispatch(zackig_core::Event::Launched(activation), window, cx);
+                        let event = if op == zackig_core::AppAction::Reveal {
+                            zackig_core::Event::Revealed(activation)
+                        } else {
+                            zackig_core::Event::Launched(activation)
+                        };
+                        panel.dispatch(event, window, cx);
                     }
                     Err(error) => panel.action_error = Some(error),
                 }
@@ -441,6 +517,7 @@ impl Render for Panel {
         let rendered = self.router.current();
         let rendered_generation = self.row_generation;
         div()
+            .key_context("Zackig")
             .on_modifiers_changed(cx.listener(|_, _, _, cx| cx.notify()))
             .capture_key_down(cx.listener(
                 move |panel, event: &gpui_kit::KeyDownEvent, window, cx| {
@@ -449,6 +526,15 @@ impl Render for Panel {
                     }
                     let mods = &event.keystroke.modifiers;
                     match event.keystroke.key.as_str() {
+                        "tab"
+                            if !event.is_held
+                                && !event.prefer_character_input
+                                && !mods.modified() =>
+                        {
+                            if let (Some(id), Some(index)) = (rendered, panel.selected) {
+                                panel.continue_result(id, index, window, cx);
+                            }
+                        }
                         "enter" if !event.is_held && !event.prefer_character_input => {
                             if let (Some(id), Some(index), Some(mods)) =
                                 (rendered, panel.selected, modifiers(mods))
@@ -581,6 +667,76 @@ mod tests {
     use gpui_kit::base::Root;
     use std::time::Duration;
     use zackig_core::Event;
+
+    #[gpui::test]
+    fn rounded_prefix_editor(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("0,3333333333".into()));
+        let mut panel = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                let mut panel = Panel::new(window, cx);
+                panel.configure_panel(
+                    &Config {
+                        output_locale: "de-DE".into(),
+                        ..Default::default()
+                    },
+                    None,
+                    window,
+                    cx,
+                );
+                panel.set_copy_handler(|_| Err(zackig_platform::ClipboardError));
+                panel.session.apply(Event::Open(None), Duration::ZERO);
+                panel
+            });
+            panel = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let panel = panel.unwrap();
+        cx.simulate_input("1/3");
+        cx.run_until_parked();
+        panel.read_with(cx, |p, _| assert!(p.formats.is_some()));
+        let stale = panel.read_with(cx, |p, _| p.router.current().unwrap());
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        panel.read_with(cx, |p, cx| {
+            assert_eq!(p.query(), "0,3333333333");
+            assert_eq!(p.input.read(cx).cursor(), p.query().len());
+        });
+        cx.simulate_input("*3");
+        cx.run_until_parked();
+        panel.read_with(cx, |p, _| {
+            assert_eq!(p.formats.as_ref().unwrap().display, "1")
+        });
+        cx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                p.perform(stale, 0, Modifiers::default(), window, cx);
+                assert!(p.action_error.is_none());
+            })
+        });
+        cx.simulate_keystrokes("enter");
+        panel.read_with(cx, |p, _| {
+            assert_eq!(p.action_error, Some(ActionError::Clipboard));
+            assert_eq!(p.query(), "0,3333333333*3");
+            assert_eq!(p.session.ans(), Some(&p.session.prefix().unwrap().value));
+        });
+        cx.simulate_keystrokes("backspace backspace");
+        cx.simulate_keystrokes(if cfg!(windows) {
+            "ctrl-a ctrl-v"
+        } else {
+            "cmd-a cmd-v"
+        });
+        cx.run_until_parked();
+        panel.read_with(cx, |p, _| {
+            assert_eq!(p.query(), "0,3333333333");
+            assert!(p.session.prefix().is_none());
+        });
+        cx.simulate_input("*3");
+        cx.run_until_parked();
+        panel.read_with(cx, |p, _| {
+            assert_eq!(p.formats.as_ref().unwrap().display, "0,9999999999")
+        });
+    }
 
     #[gpui::test]
     fn copy_modes_editor_reloads_and_rejects_stale_answers(cx: &mut TestAppContext) {

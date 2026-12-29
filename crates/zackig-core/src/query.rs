@@ -47,6 +47,12 @@ impl Router {
         }
     }
 
+    pub fn begin_session(&mut self, session: &mut crate::Session) -> QueryId {
+        let id = self.begin(session.query());
+        session.revision = Some(id);
+        id
+    }
+
     pub fn begin(&mut self, input: &str) -> QueryId {
         self.dismiss();
         self.id.revision += 1;

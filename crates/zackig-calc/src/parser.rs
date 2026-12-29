@@ -1,5 +1,5 @@
 use crate::{
-    CalcError, Outcome, Unit,
+    CalcError, EvalContext, Outcome, Unit, Value,
     lexer::{
         Token::{self, *},
         literal,
@@ -26,7 +26,24 @@ pub(crate) enum Binary {
     Of,
     Off,
 }
+#[derive(Clone, Copy)]
+pub(crate) enum Reference {
+    Ans,
+    Prefix,
+}
+
+impl Reference {
+    pub(crate) fn resolve(self, ctx: &EvalContext) -> Result<&Value, Outcome> {
+        match self {
+            Self::Ans => ctx.ans.as_ref(),
+            Self::Prefix => ctx.prefix.as_ref().map(|p| &p.value),
+        }
+        .ok_or(Outcome::Incomplete)
+    }
+}
+
 pub(crate) enum Instruction {
+    Recall(Reference),
     Push(RBig),
     Attach(Unit),
     Convert(Unit),
@@ -42,7 +59,10 @@ struct Parser<'a> {
     ambiguous: Vec<usize>,
 }
 
-pub(crate) fn parse(tokens: Vec<Token<'_>>) -> Result<Vec<Instruction>, Outcome> {
+pub(crate) fn parse(
+    tokens: Vec<Token<'_>>,
+    ctx: &EvalContext,
+) -> Result<Vec<Instruction>, Outcome> {
     if tokens.is_empty() {
         return Err(Outcome::NoMatch);
     }
@@ -54,7 +74,7 @@ pub(crate) fn parse(tokens: Vec<Token<'_>>) -> Result<Vec<Instruction>, Outcome>
     let parsed = parser
         .expression(0, 0)
         .and_then(|_| match parser.tokens.next() {
-            None => parser.resolve_m(),
+            None => parser.resolve_m(ctx),
             Some(Word(_)) => Err(Outcome::NoMatch),
             _ => Err(CalcError::Syntax.into()),
         });
@@ -65,7 +85,7 @@ pub(crate) fn parse(tokens: Vec<Token<'_>>) -> Result<Vec<Instruction>, Outcome>
             if parser
                 .program
                 .iter()
-                .any(|i| matches!(i, Instruction::Attach(_))) =>
+                .any(|i| matches!(i, Instruction::Attach(_) | Instruction::Recall(_))) =>
         {
             Err(Outcome::Incomplete)
         }
@@ -100,7 +120,7 @@ impl Measure {
 }
 
 impl Parser<'_> {
-    fn resolve_m(&mut self) -> Result<(), Outcome> {
+    fn resolve_m(&mut self, ctx: &EvalContext) -> Result<(), Outcome> {
         if self.ambiguous.is_empty() {
             return Ok(());
         }
@@ -124,6 +144,11 @@ impl Parser<'_> {
                         measure
                     });
                 }
+                Instruction::Recall(reference) => stack.push(match reference.resolve(ctx)? {
+                    Value::Scalar(_) => Measure::Scalar,
+                    Value::Quantity(q) if q.unit.is_time() => Measure::Time,
+                    _ => Measure::Other,
+                }),
                 Instruction::Push(_) => stack.push(Measure::Scalar),
                 Instruction::Apply(op) => {
                     let right = stack.pop().ok_or(CalcError::Syntax)?;
@@ -277,6 +302,10 @@ impl Parser<'_> {
             Symbol('(') => {
                 self.expression(0, depth + 1)?;
                 self.close()?;
+            }
+            Bound => self.program.push(Instruction::Recall(Reference::Prefix)),
+            Word(name) if name.eq_ignore_ascii_case("ans") => {
+                self.program.push(Instruction::Recall(Reference::Ans))
             }
             Word(name) => {
                 let function = match name.to_ascii_lowercase().as_str() {

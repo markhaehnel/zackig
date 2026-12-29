@@ -199,12 +199,20 @@ fn difference(left: Value, right: Value, forward: bool) -> Result<Value, Outcome
 }
 
 pub(crate) fn evaluate(mut input: &str, ctx: &EvalContext) -> Result<Value, Outcome> {
-    let mut value = if let Some(tail) = input.strip_prefix("today") {
+    let value = if let Some(tail) = input.strip_prefix("today") {
         input = tail.trim_start();
         Value::Date(ctx.now.date())
     } else {
         clock(&mut input, ctx)?
     };
+    resume(value, input, ctx)
+}
+
+pub(crate) fn resume(
+    mut value: Value,
+    mut input: &str,
+    ctx: &EvalContext,
+) -> Result<Value, Outcome> {
     while !input.is_empty() {
         ctx.check()?;
         let op = take(&mut input, |c| c.is_ascii_alphabetic());
