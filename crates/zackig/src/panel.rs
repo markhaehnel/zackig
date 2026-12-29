@@ -1,3 +1,4 @@
+use crate::worker::Worker;
 use gpui_kit::{
     Entity, ScrollHandle, Window,
     component::input::{Input, InputEvent, InputState},
@@ -15,8 +16,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use zackig_core::{
-    ActionError, AppRequest, Catalog, Config, Direction, Display, FIELD_HEIGHT, Modifiers, Row,
-    Session, action, direct_index,
+    ActionError, Activation, AppRequest, Catalog, Config, Direction, Display, FIELD_HEIGHT,
+    Modifiers, QueryId, Router, Row, Session, action, direct_index,
 };
 
 fn unix_seconds() -> i64 {
@@ -41,7 +42,10 @@ fn modifiers(m: &gpui_kit::Modifiers) -> Option<Modifiers> {
 pub struct Panel {
     pub(crate) display: Display,
     theme: Option<ThemeMode>,
-    pub(crate) rows: Vec<Row>,
+    pub(crate) router: Router,
+    worker: Worker,
+    precision: u8,
+    explicit: bool,
     pub(crate) index: crate::Index,
     pub(crate) discover: bool,
     pub(crate) monitor: Option<crate::index::Monitor>,
@@ -78,7 +82,12 @@ impl Panel {
         Self {
             display: Display::Primary,
             theme: None,
-            rows: Vec::new(),
+            router: Router::new(Activation(0)),
+            worker: Worker::start(cx, |input, context| async move {
+                zackig_calc::evaluate(&input, &context)
+            }),
+            precision: Config::default().precision,
+            explicit: false,
             index: crate::Index::default(),
             discover: false,
             monitor: None,
@@ -107,7 +116,9 @@ impl Panel {
         }
         self.precise = config.precise_window_control;
         self.index.search.configure(config);
-        self.refresh_catalog();
+        let reevaluate = self.precision != config.precision;
+        self.precision = config.precision;
+        self.refresh_catalog(reevaluate);
         cx.notify();
         self.theme = theme;
         match theme {
@@ -118,49 +129,109 @@ impl Panel {
 
     pub fn set_catalog(&mut self, catalog: Catalog, cx: &mut Context<Self>) {
         self.index.search.replace_catalog(catalog);
-        self.refresh_catalog();
+        self.refresh_catalog(false);
         cx.notify();
     }
 
-    pub(crate) fn refresh_catalog(&mut self) {
-        let previous = self
-            .selected
-            .and_then(|i| self.rows.get(i))
-            .map(|row| row.app().id.clone());
-        let stale = self.selected.is_none();
-        let pending = self.pending.take();
-        self.refresh_results();
-        if let Some(i) = self
-            .rows
-            .iter()
-            .position(|row| Some(&row.app().id) == previous.as_ref())
-        {
-            self.selected = Some(i);
-            self.pending = pending;
+    pub(crate) fn refresh_catalog(&mut self, reevaluate: bool) {
+        let old = self.router.rows().len();
+        let selected = self.selected.and_then(|i| self.router.rows().get(i));
+        let previous = selected.and_then(Row::app).map(|app| app.id.clone());
+        let preview = selected.is_some() && previous.is_none();
+        if reevaluate && self.router.current().is_some() {
+            self.pending = None;
+            let input = self.session.query();
+            let id = self.router.begin(input);
+            self.worker.submit(id, input, self.precision);
+        }
+        self.router.refresh_apps(&self.index.search, unix_seconds());
+        if let Some(id) = previous {
+            self.selected = self
+                .router
+                .rows()
+                .iter()
+                .position(|row| row.app().is_some_and(|app| app.id == id));
+            if self.selected.is_none() {
+                // Do not silently substitute another result for the removed row.
+                self.pending = None;
+                self.action_error = Some(ActionError::Unavailable);
+            }
+        } else if preview && (reevaluate || !self.explicit) {
+            self.selected = Some(0);
+            self.explicit = false;
+        } else if preview {
+            self.selected = self
+                .router
+                .rows()
+                .iter()
+                .position(|row| row.app().is_none());
+        }
+        self.update_layout(old);
+    }
+
+    fn update_layout(&self, old: usize) {
+        if let Some(i) = self.selected {
             self.scroll.scroll_to_item(i);
-        } else if previous.is_some() || stale {
-            // Do not silently substitute another result for the removed row.
-            self.selected = None;
-            self.action_error = Some(ActionError::Unavailable);
+        }
+        if old != self.router.rows().len() {
+            self.resize_results();
         }
     }
 
-    fn refresh_results(&mut self) {
+    pub(crate) fn dismiss_results(&mut self) {
+        self.worker.cancel();
+        self.router.dismiss();
+    }
+
+    pub(crate) fn refresh_results(&mut self) {
         self.pending = None;
         self.action_error = None;
-        let old = self.rows.len();
-        self.rows = self
-            .index
-            .search
-            .rank(self.session.query(), unix_seconds())
-            .into_iter()
-            .filter_map(|id| self.index.search.get(&id).cloned().map(Row::App))
-            .collect();
-        self.selected = Some(0);
-        self.scroll.scroll_to_item(0);
-        if old != self.rows.len() {
-            self.resize_results();
+        let old = self.router.rows().len();
+        let Some(activation) = self.session.active() else {
+            self.dismiss_results();
+            return;
+        };
+        if self.router.activation() != activation {
+            self.router = Router::new(activation);
         }
+        let query = self.session.query();
+        let id = self.router.begin(query);
+        self.worker.submit(id, query, self.precision);
+        self.router.refresh_apps(&self.index.search, unix_seconds());
+        self.selected = Some(0);
+        self.explicit = false;
+        self.update_layout(old);
+    }
+
+    pub(crate) fn publish(
+        &mut self,
+        id: QueryId,
+        outcome: zackig_calc::Outcome,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.active() != Some(id.activation) {
+            return;
+        }
+        let old = self.router.rows().len();
+        let selected = self
+            .selected
+            .and_then(|i| self.router.rows().get(i))
+            .and_then(Row::app)
+            .map(|app| app.id.clone());
+        if !self.router.accept(id, outcome) || old == self.router.rows().len() {
+            return;
+        }
+        if self.explicit
+            && let Some(id) = selected
+        {
+            self.selected = self
+                .router
+                .rows()
+                .iter()
+                .position(|row| row.app().is_some_and(|app| app.id == id));
+        }
+        self.update_layout(old);
+        cx.notify();
     }
 
     pub(crate) fn sync_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -190,6 +261,7 @@ impl Panel {
 
     fn perform(
         &mut self,
+        id: QueryId,
         index: usize,
         mods: Modifiers,
         window: &mut Window,
@@ -201,11 +273,16 @@ impl Panel {
         let Some(activation) = self.session.active() else {
             return;
         };
-        let Some(row) = self.rows.get(index) else {
+        if id.activation != activation {
+            return;
+        }
+        let Some(row) = self.router.row(id, index) else {
             return;
         };
         let Some(op) = action(row, mods) else { return };
-        let request = AppRequest::new(&self.index.search, &row.app().id, op);
+        let Some(app) = row.app() else { return };
+        let request = AppRequest::new(&self.index.search, &app.id, op);
+        let learn = self.router.can_learn(id);
         let (Ok(request), Some(life)) = (request, self.lifecycle.as_ref()) else {
             self.action_error = Some(ActionError::Unavailable);
             cx.notify();
@@ -218,6 +295,7 @@ impl Panel {
         self.pending = Some(token);
         self.action_error = None;
         self.selected = Some(index);
+        self.explicit = true;
         cx.notify();
         cx.spawn_in(window, async move |panel, cx| {
             let worker = weak.clone();
@@ -242,10 +320,10 @@ impl Panel {
                     return;
                 }
                 panel.pending = None;
-                match panel
-                    .index
-                    .record(panel.session.query(), result, unix_seconds())
-                {
+                let app_query =
+                    (learn || panel.router.can_learn(id)).then_some(panel.session.query());
+                let outcome = panel.index.finish_launch(app_query, result, unix_seconds());
+                match outcome {
                     Ok(()) => {
                         panel.dispatch(zackig_core::Event::Launched(activation), window, cx);
                     }
@@ -278,18 +356,22 @@ impl Render for Panel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.load_icons(self.scroll.top_item(), cx);
         let hint = modifiers(&window.modifiers());
+        let rendered = self.router.current();
+        let rendered_count = self.router.rows().len();
         div()
             .on_modifiers_changed(cx.listener(|_, _, _, cx| cx.notify()))
-            .capture_key_down(
-                cx.listener(|panel, event: &gpui_kit::KeyDownEvent, window, cx| {
+            .capture_key_down(cx.listener(
+                move |panel, event: &gpui_kit::KeyDownEvent, window, cx| {
                     if panel.session.active().is_none() || panel.input.read(cx).is_composing() {
                         return;
                     }
                     let mods = &event.keystroke.modifiers;
                     match event.keystroke.key.as_str() {
                         "enter" if !event.is_held && !event.prefer_character_input => {
-                            if let (Some(index), Some(mods)) = (panel.selected, modifiers(mods)) {
-                                panel.perform(index, mods, window, cx);
+                            if let (Some(id), Some(index), Some(mods)) =
+                                (rendered, panel.selected, modifiers(mods))
+                            {
+                                panel.perform(id, index, mods, window, cx);
                             }
                         }
                         key if !event.is_held
@@ -298,8 +380,14 @@ impl Render for Panel {
                             && key.len() == 1
                             && key.as_bytes()[0].is_ascii_digit() =>
                         {
-                            if let Some(index) = panel.direct((key.as_bytes()[0] - b'0') as usize) {
-                                panel.perform(index, Modifiers::default(), window, cx);
+                            // Scroll geometry still belongs to the last frame
+                            // if a preview arrived between render and keydown.
+                            if let Some(id) = rendered
+                                && rendered_count == panel.router.rows().len()
+                                && let Some(index) =
+                                    panel.direct((key.as_bytes()[0] - b'0') as usize)
+                            {
+                                panel.perform(id, index, Modifiers::default(), window, cx);
                             }
                         }
                         "up" | "down" if !mods.modified() => {
@@ -310,15 +398,18 @@ impl Render for Panel {
                             };
                             if panel.session.navigate(direction) {
                                 panel.sync_query(window, cx);
-                            } else if !panel.rows.is_empty() {
+                            } else if !panel.router.rows().is_empty() {
                                 panel.pending = None;
                                 panel.action_error = None;
                                 let next = match (panel.selected, direction) {
                                     (None, _) => 0,
                                     (Some(i), Direction::Up) => i.saturating_sub(1),
-                                    (Some(i), Direction::Down) => (i + 1).min(panel.rows.len() - 1),
+                                    (Some(i), Direction::Down) => {
+                                        (i + 1).min(panel.router.rows().len() - 1)
+                                    }
                                 };
                                 panel.selected = Some(next);
+                                panel.explicit = true;
                                 panel.scroll.scroll_to_item(next);
                                 cx.notify();
                             } else {
@@ -340,8 +431,8 @@ impl Render for Panel {
                     }
                     window.prevent_default();
                     cx.stop_propagation();
-                }),
-            )
+                },
+            ))
             .size_full()
             .flex()
             .flex_col()
@@ -369,7 +460,7 @@ impl Render for Panel {
                     )
                     .child(Input::new(&self.input)),
             )
-            .when(!self.rows.is_empty(), |view| {
+            .when(!self.router.rows().is_empty(), |view| {
                 view.child(
                     div()
                         .id("results")
@@ -379,12 +470,12 @@ impl Render for Panel {
                         .flex_col()
                         .overflow_y_scroll()
                         .track_scroll(&self.scroll)
-                        .children(self.rows.iter().enumerate().map(|(i, row)| {
+                        .children(self.router.rows().iter().enumerate().map(|(i, row)| {
                             crate::result_row::render(
                                 row,
                                 hint,
                                 Some(i) == self.selected,
-                                self.index.icon(&row.app().id),
+                                row.app().and_then(|app| self.index.icon(&app.id)),
                                 cx,
                             )
                         })),
@@ -440,37 +531,49 @@ mod tests {
                 );
             }
         });
-        panel.read_with(cx, |panel, _| assert!(panel.rows.is_empty()));
+        panel.read_with(cx, |panel, _| assert!(panel.router.rows().is_empty()));
         cx.simulate_input("v");
         for _ in 0..9 {
             cx.simulate_keystrokes("down");
         }
         panel.read_with(cx, |panel, _| {
-            assert!(panel.rows.len() > 9);
+            assert!(panel.router.rows().len() > 9);
             assert_eq!(panel.selected, Some(9));
             assert_eq!(panel.query(), "v");
         });
         cx.simulate_input("i");
         panel.read_with(cx, |panel, _| {
-            assert_eq!(panel.rows.len(), 10);
+            assert_eq!(panel.router.rows().len(), 10);
             assert_eq!(panel.selected, Some(0));
         });
         cx.simulate_input("m");
         panel.read_with(cx, |panel, _| {
-            assert_eq!(panel.rows[0].app().name, "Vim");
-            assert_eq!(panel.rows[1].app().name, "Virtual Machines");
+            assert_eq!(panel.router.rows()[0].app().unwrap().name, "Vim");
+            assert_eq!(
+                panel.router.rows()[1].app().unwrap().name,
+                "Virtual Machines"
+            );
         });
         cx.simulate_keystrokes("backspace backspace s");
         panel.read_with(cx, |panel, _| {
-            assert_eq!(panel.rows[0].app().name, "Visual Studio");
-            assert_eq!(panel.rows[1].app().name, "Visual Studio Code");
+            assert_eq!(panel.router.rows()[0].app().unwrap().name, "Visual Studio");
+            assert_eq!(
+                panel.router.rows()[1].app().unwrap().name,
+                "Visual Studio Code"
+            );
         });
         cx.simulate_input("c");
         panel.read_with(cx, |panel, _| {
             assert_eq!(panel.selected, Some(0));
-            assert_eq!(panel.rows.len(), 2);
-            assert_eq!(panel.rows[1].app().name, "Version Control");
-            assert_eq!(panel.rows[0].app().name, "Visual Studio Code");
+            assert_eq!(panel.router.rows().len(), 2);
+            assert_eq!(
+                panel.router.rows()[1].app().unwrap().name,
+                "Version Control"
+            );
+            assert_eq!(
+                panel.router.rows()[0].app().unwrap().name,
+                "Visual Studio Code"
+            );
         });
     }
 
@@ -492,10 +595,15 @@ mod tests {
         cx.simulate_input("v");
         cx.update(|window, cx| {
             panel.update(cx, |panel, cx| {
-                let mut config = Config::default();
-                config.exclude.push(panel.rows[0].app().name.clone());
+                let mut config = Config {
+                    precision: 12,
+                    ..Default::default()
+                };
+                config
+                    .exclude
+                    .push(panel.router.rows()[0].app().unwrap().name.clone());
                 panel.configure_panel(&config, None, window, cx);
-                assert!(!panel.rows.is_empty());
+                assert!(!panel.router.rows().is_empty());
                 assert_eq!(panel.selected, None);
             });
         });
@@ -549,6 +657,147 @@ mod tests {
         cx.simulate_keystrokes("up");
         panel.read_with(cx, |panel, cx| {
             assert_eq!(panel.input.read(cx).value().as_str(), "second!")
+        });
+    }
+    #[gpui::test]
+    fn late_answer_during_typing_keeps_explicit_selection(cx: &mut TestAppContext) {
+        use zackig_core::{AppEntry, AppId};
+        cx.update(gpui_kit::init);
+        let mut panel = None;
+        let (release, gate) = async_channel::bounded(1);
+        let (started, inputs) = async_channel::bounded(4);
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                let mut panel = Panel::new(window, cx);
+                panel.worker = Worker::start(cx, move |input, context| {
+                    let gate = gate.clone();
+                    started
+                        .try_send((input.clone(), context.cancelled.clone()))
+                        .unwrap();
+                    async move {
+                        if input == "2" {
+                            gate.recv().await.unwrap();
+                        }
+                        zackig_calc::evaluate(&input, &context)
+                    }
+                });
+                panel.set_catalog(
+                    Catalog::new(["2+2 Editor", "2+2 Helper"].map(|name| AppEntry {
+                        id: AppId(name.into()),
+                        name: name.into(),
+                        can_reveal: true,
+                    })),
+                    cx,
+                );
+                panel.session.apply(Event::Open(None), Duration::ZERO);
+                panel
+            });
+            panel = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let panel = panel.unwrap();
+        cx.simulate_input("2");
+        cx.run_until_parked();
+        let (first, cancelled) = inputs.try_recv().unwrap();
+        assert_eq!(first, "2");
+        cx.simulate_input("+");
+        cx.simulate_input("2");
+        cx.simulate_keystrokes("down");
+        assert!(cancelled.load(Ordering::Relaxed));
+        panel.read_with(cx, |panel, cx| {
+            assert_eq!(panel.input.read(cx).value().as_str(), "2+2");
+            assert_eq!(panel.selected, Some(1));
+            assert_eq!(panel.router.rows().len(), 2);
+        });
+        release.try_send(()).unwrap();
+        cx.run_until_parked();
+        assert_eq!(inputs.try_recv().unwrap().0, "2+2");
+        assert!(inputs.is_empty());
+        panel.read_with(cx, |panel, _| {
+            assert!(matches!(panel.router.rows()[0], Row::Calculation(_)));
+            assert_eq!(panel.selected, Some(2));
+            assert_eq!(panel.router.rows()[2].app().unwrap().name, "2+2 Helper");
+        });
+        cx.simulate_keystrokes("backspace");
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.selected, Some(0));
+            assert!(panel.router.rows().iter().all(|row| row.app().is_some()));
+        });
+    }
+
+    #[gpui::test]
+    fn late_answer_after_failed_hide_and_identical_edit(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut panel = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                let mut panel = Panel::new(window, cx);
+                panel.session.apply(Event::Open(None), Duration::ZERO);
+                panel
+            });
+            panel = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let panel = panel.unwrap();
+        cx.simulate_input("4");
+        let first = panel.read_with(cx, |panel, _| panel.router.current().unwrap());
+        cx.update(|_, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.session.apply(Event::Escape, Duration::ZERO);
+                panel.dismiss_results();
+                panel
+                    .session
+                    .apply(Event::Failed(zackig_core::Failure::Hide), Duration::ZERO);
+                panel.refresh_results();
+                panel.publish(first, zackig_calc::evaluate("42", &Default::default()), cx);
+                assert!(panel.router.rows().is_empty());
+            })
+        });
+        let second = panel.read_with(cx, |panel, _| panel.router.current().unwrap());
+        assert_ne!(first, second);
+        cx.simulate_keystrokes(if cfg!(windows) { "ctrl-a" } else { "cmd-a" });
+        cx.simulate_input("4");
+        panel.read_with(cx, |panel, _| {
+            assert_ne!(panel.router.current(), Some(second));
+            assert_eq!(panel.query(), "4");
+        });
+    }
+
+    #[gpui::test]
+    fn late_answer_stale_shortcut_cannot_dispatch_new_app(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut panel = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                let mut panel = Panel::new(window, cx);
+                panel.set_catalog(fixtures::catalog(), cx);
+                panel.session.apply(Event::Open(None), Duration::ZERO);
+                panel
+            });
+            panel = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let panel = panel.unwrap();
+        cx.simulate_input("4");
+        let old = panel.read_with(cx, |panel, _| panel.router.current().unwrap());
+        cx.simulate_keystrokes("backspace");
+        cx.simulate_input("vim");
+        cx.update(|window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.perform(old, 0, Modifiers::default(), window, cx);
+                assert_eq!(panel.action_error, None);
+                // Without a native desktop, a current app dispatch reaches the
+                // unavailable path. The stale shortcut must never reach it.
+                panel.perform(
+                    panel.router.current().unwrap(),
+                    0,
+                    Modifiers::default(),
+                    window,
+                    cx,
+                );
+                assert_eq!(panel.action_error, Some(ActionError::Unavailable));
+            })
         });
     }
 }

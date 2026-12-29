@@ -1,14 +1,19 @@
 use crate::{AppEntry, AppId, Search};
 use std::ops::Range;
 
+use zackig_calc::{CalcError, Value};
+
 pub enum Row {
+    Calculation(Value),
+    Error(CalcError),
     App(AppEntry),
 }
 
 impl Row {
-    pub fn app(&self) -> &AppEntry {
+    pub fn app(&self) -> Option<&AppEntry> {
         match self {
-            Self::App(app) => app,
+            Self::App(app) => Some(app),
+            _ => None,
         }
     }
 }
@@ -39,8 +44,9 @@ impl AppAction {
 }
 
 pub fn action(row: &Row, modifiers: Modifiers) -> Option<Action> {
+    let app = row.app()?;
     match (modifiers.primary, modifiers.shift) {
-        (true, false) if row.app().can_reveal => Some(Action::Reveal),
+        (true, false) if app.can_reveal => Some(Action::Reveal),
         (true, _) => None,
         (_, true) => Some(Action::New),
         _ => Some(Action::Open),

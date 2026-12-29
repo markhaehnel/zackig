@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+zackig-calc = { path = "../zackig-calc" }
 keyboard-types = "0.8"
 toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 icu_locale_core = { version = "2", features = ["alloc"] }

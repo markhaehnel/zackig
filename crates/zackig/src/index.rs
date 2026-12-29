@@ -123,6 +123,23 @@ impl Index {
         index
     }
 
+    /// Revalidate even when a launch beats classification or matches math.
+    /// Only confirmed app queries may update either learning table.
+    pub fn finish_launch(
+        &mut self,
+        app_query: Option<&str>,
+        result: Result<Receipt, ActionError>,
+        now: i64,
+    ) -> Result<(), ActionError> {
+        if let Some(query) = app_query {
+            return self.record(query, result, now);
+        }
+        self.search
+            .get(&result?.id)
+            .map(|_| ())
+            .ok_or(ActionError::Unavailable)
+    }
+
     pub fn record(
         &mut self,
         query: &str,
@@ -210,7 +227,7 @@ impl Panel {
         if self.monitor.is_some() {
             self.cancel_action(false);
             self.index.search.replace_catalog(Catalog::default());
-            self.refresh_catalog();
+            self.refresh_catalog(false);
         }
         let wake = stop.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -279,7 +296,7 @@ impl Panel {
                             if let Some(life) = &mut panel.lifecycle {
                                 life.desktop.discovery = desktop;
                             }
-                            panel.refresh_catalog();
+                            panel.refresh_catalog(false);
                             cx.notify();
                         }
                     })
@@ -300,8 +317,9 @@ impl Panel {
     pub(crate) fn load_icons(&mut self, first: usize, cx: &mut Context<Self>) {
         let Some(life) = &self.lifecycle else { return };
         let generation = self.index.generation;
-        for row in self.rows.iter().skip(first).take(9) {
-            let id = row.app().id.clone();
+        for row in self.router.rows().iter().skip(first).take(9) {
+            let Some(app) = row.app() else { continue };
+            let id = app.id.clone();
             if self.index.icons.contains_key(&id) {
                 continue;
             }

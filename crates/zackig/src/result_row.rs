@@ -14,6 +14,23 @@ pub(crate) fn render(
     icon: Option<std::sync::Arc<gpui_kit::RenderImage>>,
     cx: &App,
 ) -> impl IntoElement {
+    use zackig_calc::{CalcError, Number, Value};
+    let (symbol, text) = match row {
+        Row::App(app) => ("", app.name.clone()),
+        Row::Calculation(Value::Scalar(Number::Exact(n))) => ("=", n.to_string()),
+        Row::Calculation(Value::Scalar(Number::Approx(n))) => ("≈", n.to_string()),
+        Row::Error(error) => (
+            "!",
+            match error {
+                CalcError::Syntax => "Invalid expression",
+                CalcError::Grouping => "Invalid digit grouping",
+                CalcError::DivisionByZero => "Cannot divide by zero",
+                CalcError::Domain => "Outside the function's domain",
+                CalcError::Limit => "Calculation limit exceeded",
+            }
+            .into(),
+        ),
+    };
     div()
         .flex()
         .items_center()
@@ -24,11 +41,12 @@ pub(crate) fn render(
         .flex_shrink_0()
         .child(match icon {
             Some(image) => gpui_kit::img(image).size(px(20.)).into_any_element(),
+            None if !symbol.is_empty() => div().w(px(20.)).child(symbol).into_any_element(),
             None => Icon::default()
                 .path("icons/square-terminal.svg")
                 .into_any_element(),
         })
-        .child(div().flex_1().truncate().child(row.app().name.clone()))
+        .child(div().flex_1().truncate().child(text))
         .when(selected, |view| {
             view.bg(cx.theme().primary)
                 .text_color(cx.theme().primary_foreground)

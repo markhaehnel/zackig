@@ -8918,6 +8918,7 @@ dependencies = [
  "tray-icon",
  "windows 0.62.2",
  "windows-sys 0.61.2",
+ "zackig-calc",
  "zackig-core",
  "zackig-platform",
 ]
@@ -8940,6 +8941,7 @@ dependencies = [
  "keyboard-types",
  "toml_edit 0.25.22+spec-1.1.0",
  "unicode-normalization",
+ "zackig-calc",
 ]
 
 [[package]]

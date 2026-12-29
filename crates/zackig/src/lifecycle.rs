@@ -463,6 +463,14 @@ impl Panel {
             .any(|e| matches!(e, Effect::Show(_) | Effect::Hide))
         {
             self.cancel_action(matches!(event, Event::Blur(_)));
+            if self.session.active().is_none() {
+                self.dismiss_results();
+            } else if !effects.contains(&Effect::SyncQuery) {
+                self.refresh_results();
+            }
+        }
+        if matches!(event, Event::Failed(Failure::Hide)) && self.session.active().is_some() {
+            self.refresh_results();
         }
         for effect in effects {
             let Some(life) = &mut self.lifecycle else {
@@ -485,7 +493,7 @@ impl Panel {
                 Effect::Show(id) => {
                     life.expiry = None;
                     life.area = Some(life.desktop.work_area(self.display, prior));
-                    if !life.place(self.rows.len()) {
+                    if !life.place(self.router.rows().len()) {
                         self.dispatch(Event::Failed(Failure::Show(id)), window, cx);
                         break;
                     }
@@ -524,7 +532,7 @@ impl Panel {
     pub(crate) fn resize_results(&self) {
         if let Some(life) = &self.lifecycle
             && life.area.is_some()
-            && !life.place(self.rows.len())
+            && !life.place(self.router.rows().len())
         {
             eprintln!("Cannot resize launcher");
         }

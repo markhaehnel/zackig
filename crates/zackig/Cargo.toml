@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+zackig-calc = { path = "../zackig-calc" }
 image = { version = "0.25", default-features = false }
 dirs = "6"
 notify = "9"

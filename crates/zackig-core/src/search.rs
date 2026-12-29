@@ -91,13 +91,17 @@ impl Search {
     }
 
     pub fn rank(&self, query: &str, now: i64) -> Vec<AppId> {
+        self.rank_with_aliases(query, now).0
+    }
+
+    pub(crate) fn rank_with_aliases(&self, query: &str, now: i64) -> (Vec<AppId>, usize) {
         // Bound normalization and fuzzy matching even on large pastes.
         if query.len() > 4096 {
-            return vec![];
+            return (vec![], 0);
         }
         let query = normalize_key(query);
         if query.is_empty() {
-            return vec![];
+            return (vec![], 0);
         }
         let alias = self.aliases.get(&query);
         let favorite = self.learning.favorite_key(&query);
@@ -131,7 +135,14 @@ impl Search {
             };
             (tier, (score * 1_000_000.0).round() as i64, name, id)
         });
-        matches.into_iter().map(|(_, _, id)| id.clone()).collect()
+        let aliases = matches
+            .iter()
+            .take_while(|(q, _, _)| matches!(q, Quality::Alias))
+            .count();
+        (
+            matches.into_iter().map(|(_, _, id)| id.clone()).collect(),
+            aliases,
+        )
     }
 }
 
