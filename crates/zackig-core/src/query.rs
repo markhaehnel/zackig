@@ -1,10 +1,26 @@
 use crate::{Activation, Row, Search};
-use zackig_calc::Outcome;
+use zackig_calc::{EvalContext, Outcome, evaluate};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct QueryId {
     pub activation: Activation,
     pub revision: u64,
+}
+
+/// Captured at dispatch so a destination taking focus cannot cancel
+/// classification of the confirmed launch along with the live preview.
+pub struct LaunchQuery {
+    input: String,
+    app_only: Option<bool>,
+}
+
+impl LaunchQuery {
+    /// Resolve a still-pending classification on the launch worker.
+    pub fn app_query(self, context: &EvalContext) -> Option<String> {
+        self.app_only
+            .unwrap_or_else(|| matches!(evaluate(&self.input, context), Outcome::NoMatch))
+            .then_some(self.input)
+    }
 }
 
 pub struct Router {
@@ -95,6 +111,13 @@ impl Router {
         };
         self.rows.insert(self.aliases, row);
         true
+    }
+
+    pub fn launch_query(&self, id: QueryId) -> Option<LaunchQuery> {
+        (self.current() == Some(id)).then(|| LaunchQuery {
+            input: self.input.clone(),
+            app_only: self.app_only,
+        })
     }
 
     /// An early app launch must not train on an unclassified expression.

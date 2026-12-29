@@ -99,7 +99,7 @@ fn late_answer_distinguishes_app_partial_and_error() {
 }
 
 #[test]
-fn late_answer_launch_before_classification_does_not_train() {
+fn late_answer_launch_before_classification_learns_only_app_queries() {
     use zackig_core::{AppAction, Receipt};
     let mut index = zackig::Index::default();
     index.search = search(false);
@@ -108,34 +108,35 @@ fn late_answer_launch_before_classification_does_not_train() {
         action: AppAction::Open,
         id: AppId("Vim".into()),
     };
+    // A provider can recognize an otherwise learnable app name.
     let id = router.begin("Vim");
-    router.refresh_apps(&index.search, 0);
-    index
-        .finish_launch(
-            router.can_learn(id).then_some("Vim"),
-            Ok(receipt.clone()),
-            1,
-        )
-        .unwrap();
-    assert!(index.search.learning().favorite("Vim").is_none());
-    // Simulate a provider recognizing an otherwise learnable app name.
     assert!(router.accept(id, calc("42")));
+    let classified = router
+        .launch_query(id)
+        .unwrap()
+        .app_query(&EvalContext::default());
     index
-        .finish_launch(
-            router.can_learn(id).then_some("Vim"),
-            Ok(receipt.clone()),
-            2,
-        )
+        .finish_launch(classified.as_deref(), Ok(receipt.clone()), 1)
         .unwrap();
     assert!(index.search.learning().statistics().next().is_none());
+
+    let id = router.begin("2+2");
+    let pending = router.launch_query(id).unwrap();
+    router.dismiss();
+    assert!(pending.app_query(&EvalContext::default()).is_none());
+
     let id = router.begin("Vim");
-    assert!(router.accept(id, calc("Vim")));
+    router.refresh_apps(&index.search, 0);
+    let pending = router.launch_query(id).unwrap();
+    assert!(!router.can_learn(id));
+    // A successful launch may blur and dismiss the original preview first.
+    router.dismiss();
+    assert!(router.launch_query(id).is_none());
+    assert!(index.search.learning().favorite("Vim").is_none());
+    let classified = pending.app_query(&EvalContext::default());
     index
-        .finish_launch(
-            router.can_learn(id).then_some("Vim"),
-            Ok(receipt.clone()),
-            3,
-        )
+        .finish_launch(classified.as_deref(), Ok(receipt.clone()), 2)
         .unwrap();
     assert_eq!(index.search.learning().favorite("Vim"), Some(&receipt.id));
+    assert_eq!(index.search.learning().statistics().next().unwrap().1, 1);
 }

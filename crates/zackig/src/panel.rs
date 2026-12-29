@@ -39,13 +39,21 @@ fn modifiers(m: &gpui_kit::Modifiers) -> Option<Modifiers> {
     })
 }
 
+#[derive(PartialEq)]
+enum Selection {
+    Automatic,
+    App,
+    Preview,
+}
+
 pub struct Panel {
     pub(crate) display: Display,
     theme: Option<ThemeMode>,
     pub(crate) router: Router,
     worker: Worker,
     precision: u8,
-    explicit: bool,
+    selection: Selection,
+    row_generation: u64,
     pub(crate) index: crate::Index,
     pub(crate) discover: bool,
     pub(crate) monitor: Option<crate::index::Monitor>,
@@ -87,7 +95,8 @@ impl Panel {
                 zackig_calc::evaluate(&input, &context)
             }),
             precision: Config::default().precision,
-            explicit: false,
+            selection: Selection::Automatic,
+            row_generation: 0,
             index: crate::Index::default(),
             discover: false,
             monitor: None,
@@ -156,9 +165,8 @@ impl Panel {
                 self.pending = None;
                 self.action_error = Some(ActionError::Unavailable);
             }
-        } else if preview && (reevaluate || !self.explicit) {
+        } else if preview && self.selection == Selection::Automatic {
             self.selected = Some(0);
-            self.explicit = false;
         } else if preview {
             self.selected = self
                 .router
@@ -169,7 +177,8 @@ impl Panel {
         self.update_layout(old);
     }
 
-    fn update_layout(&self, old: usize) {
+    fn update_layout(&mut self, old: usize) {
+        self.row_generation += 1;
         if let Some(i) = self.selected {
             self.scroll.scroll_to_item(i);
         }
@@ -199,7 +208,7 @@ impl Panel {
         self.worker.submit(id, query, self.precision);
         self.router.refresh_apps(&self.index.search, unix_seconds());
         self.selected = Some(0);
-        self.explicit = false;
+        self.selection = Selection::Automatic;
         self.update_layout(old);
     }
 
@@ -221,7 +230,13 @@ impl Panel {
         if !self.router.accept(id, outcome) || old == self.router.rows().len() {
             return;
         }
-        if self.explicit
+        if self.selection == Selection::Preview {
+            self.selected = self
+                .router
+                .rows()
+                .iter()
+                .position(|row| row.app().is_none());
+        } else if self.selection == Selection::App
             && let Some(id) = selected
         {
             self.selected = self
@@ -243,7 +258,12 @@ impl Panel {
         cx.notify();
     }
 
-    fn direct(&self, digit: usize) -> Option<usize> {
+    fn direct(&self, digit: usize, rendered_generation: u64) -> Option<usize> {
+        // The old frame's geometry cannot address a refreshed catalog,
+        // even if its length has not changed.
+        if rendered_generation != self.row_generation {
+            return None;
+        }
         // GPUI's top_item and bottom_item can include a row touching
         // the viewport boundary. Count only fully visible items.
         let bounds = self.scroll.bounds();
@@ -267,7 +287,9 @@ impl Panel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pending.is_some() {
+        if self.pending.is_some()
+            || (self.selection == Selection::Preview && self.selected.is_none())
+        {
             return;
         }
         let Some(activation) = self.session.active() else {
@@ -282,7 +304,13 @@ impl Panel {
         let Some(op) = action(row, mods) else { return };
         let Some(app) = row.app() else { return };
         let request = AppRequest::new(&self.index.search, &app.id, op);
-        let learn = self.router.can_learn(id);
+        let Some(query) = self.router.launch_query(id) else {
+            return;
+        };
+        let context = zackig_calc::EvalContext {
+            precision: self.precision,
+            ..Default::default()
+        };
         let (Ok(request), Some(life)) = (request, self.lifecycle.as_ref()) else {
             self.action_error = Some(ActionError::Unavailable);
             cx.notify();
@@ -295,14 +323,14 @@ impl Panel {
         self.pending = Some(token);
         self.action_error = None;
         self.selected = Some(index);
-        self.explicit = true;
+        self.selection = Selection::App;
         cx.notify();
         cx.spawn_in(window, async move |panel, cx| {
             let worker = weak.clone();
-            let result = cx
+            let (result, app_query) = cx
                 .background_executor()
                 .spawn(async move {
-                    request.dispatch(|id, op| {
+                    let result = request.dispatch(|id, op| {
                         discovery.dispatch(id, op, precise, |stage| {
                             // A blur blocks submission. Only an outstanding token
                             // permits post-launch work for the active destination.
@@ -311,7 +339,9 @@ impl Panel {
                                     || t.load(Ordering::Acquire)
                             })
                         })
-                    })
+                    });
+                    let app_query = result.as_ref().ok().and_then(|_| query.app_query(&context));
+                    (result, app_query)
                 })
                 .await;
             let _ = panel.update_in(cx, |panel, window, cx| {
@@ -320,9 +350,10 @@ impl Panel {
                     return;
                 }
                 panel.pending = None;
-                let app_query =
-                    (learn || panel.router.can_learn(id)).then_some(panel.session.query());
-                let outcome = panel.index.finish_launch(app_query, result, unix_seconds());
+                let outcome =
+                    panel
+                        .index
+                        .finish_launch(app_query.as_deref(), result, unix_seconds());
                 match outcome {
                     Ok(()) => {
                         panel.dispatch(zackig_core::Event::Launched(activation), window, cx);
@@ -357,7 +388,7 @@ impl Render for Panel {
         self.load_icons(self.scroll.top_item(), cx);
         let hint = modifiers(&window.modifiers());
         let rendered = self.router.current();
-        let rendered_count = self.router.rows().len();
+        let rendered_generation = self.row_generation;
         div()
             .on_modifiers_changed(cx.listener(|_, _, _, cx| cx.notify()))
             .capture_key_down(cx.listener(
@@ -380,12 +411,11 @@ impl Render for Panel {
                             && key.len() == 1
                             && key.as_bytes()[0].is_ascii_digit() =>
                         {
-                            // Scroll geometry still belongs to the last frame
-                            // if a preview arrived between render and keydown.
                             if let Some(id) = rendered
-                                && rendered_count == panel.router.rows().len()
-                                && let Some(index) =
-                                    panel.direct((key.as_bytes()[0] - b'0') as usize)
+                                && let Some(index) = panel.direct(
+                                    (key.as_bytes()[0] - b'0') as usize,
+                                    rendered_generation,
+                                )
                             {
                                 panel.perform(id, index, Modifiers::default(), window, cx);
                             }
@@ -409,7 +439,11 @@ impl Render for Panel {
                                     }
                                 };
                                 panel.selected = Some(next);
-                                panel.explicit = true;
+                                panel.selection = if panel.router.rows()[next].app().is_some() {
+                                    Selection::App
+                                } else {
+                                    Selection::Preview
+                                };
                                 panel.scroll.scroll_to_item(next);
                                 cx.notify();
                             } else {
@@ -798,6 +832,96 @@ mod tests {
                 );
                 assert_eq!(panel.action_error, Some(ActionError::Unavailable));
             })
+        });
+    }
+
+    #[gpui::test]
+    fn late_answer_digit_ignores_same_length_catalog_swap(cx: &mut TestAppContext) {
+        use zackig_core::{AppEntry, AppId};
+        fn catalog(last: &str) -> Catalog {
+            Catalog::new(["Vim", last].map(|name| AppEntry {
+                name: name.into(),
+                id: AppId(name.into()),
+                can_reveal: true,
+            }))
+        }
+        cx.update(gpui_kit::init);
+        let mut panel = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                let mut panel = Panel::new(window, cx);
+                panel.set_catalog(catalog("Vim A"), cx);
+                panel.session.apply(Event::Open(None), Duration::ZERO);
+                panel
+            });
+            panel = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let panel = panel.unwrap();
+        cx.simulate_input("vim");
+        let digit = if cfg!(windows) { "ctrl-2" } else { "cmd-2" };
+        cx.update(|_, cx| {
+            panel.update(cx, |panel, cx| {
+                let rendered = panel.row_generation;
+                assert_eq!(panel.direct(2, rendered), Some(1));
+                assert_eq!(panel.router.rows()[1].app().unwrap().name, "Vim A");
+                panel.set_catalog(catalog("Vim B"), cx);
+                assert_eq!(panel.router.rows()[1].app().unwrap().name, "Vim B");
+                assert_eq!(panel.action_error, None);
+                assert_eq!(panel.direct(2, rendered), None);
+            });
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes(digit);
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.action_error, Some(ActionError::Unavailable))
+        });
+    }
+
+    #[gpui::test]
+    fn late_answer_precision_preserves_selected_preview(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut config = Config::default();
+        config.aliases.insert("4".into(), "Vim".into());
+        let mut panel = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                let mut panel = Panel::new(window, cx);
+                panel.set_catalog(fixtures::catalog(), cx);
+                panel.configure_panel(&config, None, window, cx);
+                panel.session.apply(Event::Open(None), Duration::ZERO);
+                panel
+            });
+            panel = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let panel = panel.unwrap();
+        cx.simulate_input("4");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down");
+        cx.update(|window, cx| {
+            panel.update(cx, |panel, cx| {
+                assert_eq!(panel.selected, Some(1));
+                config.precision = 12;
+                panel.configure_panel(&config, None, window, cx);
+                assert_eq!(panel.selected, None);
+                assert_eq!(panel.router.rows().len(), 1);
+                panel.perform(
+                    panel.router.current().unwrap(),
+                    0,
+                    Modifiers::default(),
+                    window,
+                    cx,
+                );
+                assert_eq!(panel.action_error, None);
+            })
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.selected, Some(1));
+            assert!(matches!(panel.router.rows()[1], Row::Calculation(_)));
+            assert_eq!(panel.action_error, None);
         });
     }
 }
