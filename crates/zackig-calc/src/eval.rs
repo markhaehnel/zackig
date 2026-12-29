@@ -89,7 +89,9 @@ pub(crate) fn run(program: Vec<Instruction>, ctx: &EvalContext) -> Result<Value,
                 x.value = match x.value {
                     Value::Scalar(n) => Value::Scalar(n.negate()),
                     Value::Quantity(q) => {
-                        Value::Quantity(Quantity::new(q.magnitude.negate(), q.unit, precision)?)
+                        let mut negated = Quantity::new(q.magnitude.negate(), q.unit, precision)?;
+                        negated.explicit_time = q.explicit_time;
+                        Value::Quantity(negated)
                     }
                     _ => return Err(CalcError::Dimensions.into()),
                 };
@@ -120,11 +122,14 @@ pub(crate) fn run(program: Vec<Instruction>, ctx: &EvalContext) -> Result<Value,
     }
     ctx.check()?;
     Ok(match stack.pop().ok_or(CalcError::Syntax)?.value {
-        Value::Scalar(n) => Value::Scalar(n.rendered()?),
-        Value::Quantity(q) => Value::Quantity(Quantity {
-            magnitude: q.magnitude.rendered()?,
-            ..q
-        }),
+        Value::Scalar(n) => Value::Scalar(n.rendered(ctx.precision)?),
+        Value::Quantity(mut q) => {
+            if let Some(hours) = q.plain_hours()? {
+                hours.rendered(ctx.precision)?;
+            }
+            q.magnitude = q.magnitude.rendered(ctx.precision)?;
+            Value::Quantity(q)
+        }
         value => value,
     })
 }

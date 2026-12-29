@@ -32,10 +32,19 @@ impl Unit {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Quantity {
     pub magnitude: Number,
     pub unit: Unit,
+    /// Preserve the user's explicit duration conversion for plain copy.
+    pub(crate) explicit_time: bool,
+}
+
+// Copy preferences do not change the mathematical quantity.
+impl PartialEq for Quantity {
+    fn eq(&self, other: &Self) -> bool {
+        self.magnitude == other.magnitude && self.unit == other.unit
+    }
 }
 
 fn ratio((n, d): Ratio) -> Number {
@@ -44,7 +53,11 @@ fn ratio((n, d): Ratio) -> Number {
 
 impl Quantity {
     pub(crate) fn new(magnitude: Number, unit: Unit, precision: usize) -> Result<Self, CalcError> {
-        let q = Self { magnitude, unit };
+        let q = Self {
+            magnitude,
+            unit,
+            explicit_time: false,
+        };
         if unit.offset.is_some() {
             let negative = match q.base(precision)? {
                 Number::Exact(n) => n < RBig::ZERO,
@@ -84,7 +97,15 @@ impl Quantity {
         Ok(Self {
             magnitude,
             unit: target,
+            explicit_time: target.is_time(),
         })
+    }
+
+    pub(crate) fn plain_hours(&self) -> Result<Option<Number>, CalcError> {
+        if self.unit.is_time() && !self.explicit_time && self.unit.symbol != "h" {
+            return Ok(Some(self.convert(Unit::parse("h").unwrap())?.magnitude));
+        }
+        Ok(None)
     }
 
     pub(crate) fn linear(&self) -> Result<(), CalcError> {
@@ -102,6 +123,7 @@ impl Quantity {
             Value::Quantity(Self {
                 magnitude: value,
                 unit: Unit::base(dimensions),
+                explicit_time: false,
             })
         }
     }
@@ -119,7 +141,7 @@ impl Quantity {
                 let rhs = rhs.convert(self.unit)?;
                 Ok(Value::Quantity(Self {
                     magnitude: self.magnitude.binary(op, rhs.magnitude, precision)?,
-                    unit: self.unit,
+                    ..self
                 }))
             }
             Binary::Mul | Binary::Div => {

@@ -7,6 +7,9 @@ use gpui_kit::{
     prelude::*,
     px,
 };
+use zackig_calc::{FormatOptions, Formats};
+use zackig_core::CopyMode;
+use zackig_platform::Desktop;
 
 use std::{
     sync::{
@@ -19,6 +22,21 @@ use zackig_core::{
     ActionError, Activation, AppRequest, Catalog, Config, Direction, Display, FIELD_HEIGHT,
     Modifiers, QueryId, Router, Row, Session, action, direct_index,
 };
+
+fn locales(config: &Config) -> (String, String) {
+    let system = zackig_platform::system_locale();
+    let resolve = |tag: &String| {
+        if tag == "system" {
+            system.clone()
+        } else {
+            tag.clone()
+        }
+    };
+    (
+        resolve(&config.output_locale),
+        resolve(&config.clipboard_locale),
+    )
+}
 
 fn unix_seconds() -> i64 {
     SystemTime::now()
@@ -51,7 +69,9 @@ pub struct Panel {
     theme: Option<ThemeMode>,
     pub(crate) router: Router,
     worker: Worker,
-    precision: u8,
+    locales: (String, String),
+    options: Arc<FormatOptions>,
+    formats: Option<Formats>,
     selection: Selection,
     row_generation: u64,
     pub(crate) index: crate::Index,
@@ -87,6 +107,8 @@ impl Panel {
             }
         })
         .detach();
+        let config = Config::default();
+        let locales = locales(&config);
         Self {
             display: Display::Primary,
             theme: None,
@@ -94,7 +116,9 @@ impl Panel {
             worker: Worker::start(cx, |input, context| async move {
                 zackig_calc::evaluate(&input, &context)
             }),
-            precision: Config::default().precision,
+            options: Arc::new(FormatOptions::new(&locales.0, &locales.1, config.precision)),
+            locales,
+            formats: None,
             selection: Selection::Automatic,
             row_generation: 0,
             index: crate::Index::default(),
@@ -125,8 +149,12 @@ impl Panel {
         }
         self.precise = config.precise_window_control;
         self.index.search.configure(config);
-        let reevaluate = self.precision != config.precision;
-        self.precision = config.precision;
+        let locales = locales(config);
+        let reevaluate = self.options.precision != config.precision || self.locales != locales;
+        if reevaluate {
+            self.options = Arc::new(FormatOptions::new(&locales.0, &locales.1, config.precision));
+            self.locales = locales;
+        }
         self.refresh_catalog(reevaluate);
         cx.notify();
         self.theme = theme;
@@ -150,8 +178,9 @@ impl Panel {
         if reevaluate && self.router.current().is_some() {
             self.pending = None;
             let input = self.session.query();
+            self.formats = None;
             let id = self.router.begin(input);
-            self.worker.submit(id, input, self.precision);
+            self.worker.submit(id, input, self.options.clone());
         }
         self.router.refresh_apps(&self.index.search, unix_seconds());
         if let Some(id) = previous {
@@ -189,6 +218,7 @@ impl Panel {
 
     pub(crate) fn dismiss_results(&mut self) {
         self.worker.cancel();
+        self.formats = None;
         self.router.dismiss();
     }
 
@@ -204,8 +234,9 @@ impl Panel {
             self.router = Router::new(activation);
         }
         let query = self.session.query();
+        self.formats = None;
         let id = self.router.begin(query);
-        self.worker.submit(id, query, self.precision);
+        self.worker.submit(id, query, self.options.clone());
         self.router.refresh_apps(&self.index.search, unix_seconds());
         self.selected = Some(0);
         self.selection = Selection::Automatic;
@@ -216,6 +247,7 @@ impl Panel {
         &mut self,
         id: QueryId,
         outcome: zackig_calc::Outcome,
+        formats: Option<Formats>,
         cx: &mut Context<Self>,
     ) {
         if self.session.active() != Some(id.activation) {
@@ -230,6 +262,7 @@ impl Panel {
         if !self.router.accept(id, outcome) || old == self.router.rows().len() {
             return;
         }
+        self.formats = formats;
         if self.selection == Selection::Preview {
             self.selected = self
                 .router
@@ -301,13 +334,29 @@ impl Panel {
         let Some(row) = self.router.row(id, index) else {
             return;
         };
+        if let Some(mode) = CopyMode::for_row(row, mods) {
+            let (Some(formats), Some(life)) = (&self.formats, &self.lifecycle) else {
+                return;
+            };
+            if !life.desktop.key() {
+                return;
+            }
+            match mode.transfer(formats, |text| life.desktop.copy(text)) {
+                Ok(event) => self.dispatch(event, window, cx),
+                Err(error) => {
+                    self.action_error = Some(error);
+                    cx.notify();
+                }
+            }
+            return;
+        }
         let Some(op) = action(row, mods) else { return };
         let Some(app) = row.app() else { return };
         let request = AppRequest::new(&self.index.search, &app.id, op);
         let Some(query) = self.router.launch_query(id) else {
             return;
         };
-        let precision = self.precision;
+        let precision = self.options.precision;
         let (Ok(request), Some(life)) = (request, self.lifecycle.as_ref()) else {
             self.action_error = Some(ActionError::Unavailable);
             cx.notify();
@@ -509,6 +558,7 @@ impl Render for Panel {
                         .children(self.router.rows().iter().enumerate().map(|(i, row)| {
                             crate::result_row::render(
                                 row,
+                                self.formats.as_ref(),
                                 hint,
                                 Some(i) == self.selected,
                                 row.app().and_then(|app| self.index.icon(&app.id)),
@@ -531,6 +581,53 @@ mod tests {
     use gpui_kit::base::Root;
     use std::time::Duration;
     use zackig_core::Event;
+
+    #[gpui::test]
+    fn copy_modes_editor_reloads_and_rejects_stale_answers(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut panel = None;
+        let mut config = Config {
+            output_locale: "de-DE".into(),
+            clipboard_locale: "en-US".into(),
+            ..Default::default()
+        };
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                let mut panel = Panel::new(window, cx);
+                panel.configure_panel(&config, None, window, cx);
+                panel.session.apply(Event::Open(None), Duration::ZERO);
+                panel
+            });
+            panel = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let panel = panel.unwrap();
+        cx.simulate_input("12 inch in mm");
+        cx.run_until_parked();
+        let stale = panel.read_with(cx, |panel, _| {
+            let formats = panel.formats.as_ref().unwrap();
+            assert_eq!(formats.display, "304,8 mm");
+            assert_eq!(formats.plain, "304.8");
+            panel.router.current().unwrap()
+        });
+        cx.update(|window, cx| {
+            panel.update(cx, |panel, cx| {
+                config.clipboard_locale = "de-DE".into();
+                panel.configure_panel(&config, None, window, cx);
+                assert!(panel.formats.is_none());
+                assert!(panel.router.row(stale, 0).is_none());
+            })
+        });
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| {
+            let formats = panel.formats.as_ref().unwrap();
+            assert_eq!(formats.formatted, "304,8 mm");
+            assert_eq!(formats.plain, "304,8");
+        });
+        cx.simulate_input("+");
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| assert!(panel.formats.is_none()));
+    }
 
     #[gpui::test]
     fn classic_results_follow_input_and_selection(cx: &mut TestAppContext) {
@@ -786,7 +883,12 @@ mod tests {
                     .session
                     .apply(Event::Failed(zackig_core::Failure::Hide), Duration::ZERO);
                 panel.refresh_results();
-                panel.publish(first, zackig_calc::evaluate("42", &Default::default()), cx);
+                panel.publish(
+                    first,
+                    zackig_calc::evaluate("42", &Default::default()),
+                    None,
+                    cx,
+                );
                 assert!(panel.router.rows().is_empty());
             })
         });

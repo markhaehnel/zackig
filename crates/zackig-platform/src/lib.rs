@@ -25,7 +25,16 @@ pub enum DispatchStage {
     FollowUp,
 }
 
+#[cfg(target_os = "macos")]
+pub use macos::clipboard::system_locale;
+#[cfg(windows)]
+pub use windows::clipboard::system_locale;
+
+#[derive(Debug)]
+pub struct ClipboardError;
+
 pub trait Desktop {
+    fn copy(&self, text: &str) -> Result<(), ClipboardError>;
     fn dispatch(&self, id: &AppId, action: AppAction) -> Result<Receipt, ActionError> {
         self.discovery().dispatch(id, action, false, |_| true)
     }

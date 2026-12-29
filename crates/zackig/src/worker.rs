@@ -4,13 +4,13 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use zackig_calc::{EvalContext, Outcome};
+use zackig_calc::{EvalContext, FormatOptions, Outcome, format_value};
 use zackig_core::QueryId;
 
 struct Job {
     id: QueryId,
     input: String,
-    precision: u8,
+    options: Arc<FormatOptions>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -32,20 +32,25 @@ impl Worker {
                     continue;
                 }
                 let evaluate = evaluate.clone();
-                let outcome = cx
+                let (outcome, formats) = cx
                     .background_executor()
                     .spawn(async move {
                         // Resolving the current local zone may read system files.
                         let context = EvalContext {
-                            precision: job.precision,
+                            precision: job.options.precision,
                             cancelled: job.cancelled,
                             ..Default::default()
                         };
-                        evaluate(job.input, context).await
+                        let outcome = evaluate(job.input, context).await;
+                        let formats = match &outcome {
+                            Outcome::Value(value) => Some(format_value(value, &job.options)),
+                            _ => None,
+                        };
+                        (outcome, formats)
                     })
                     .await;
                 if panel
-                    .update(cx, |panel, cx| panel.publish(job.id, outcome, cx))
+                    .update(cx, |panel, cx| panel.publish(job.id, outcome, formats, cx))
                     .is_err()
                 {
                     break;
@@ -59,7 +64,7 @@ impl Worker {
         }
     }
 
-    pub fn submit(&mut self, id: QueryId, input: &str, precision: u8) {
+    pub fn submit(&mut self, id: QueryId, input: &str, options: Arc<FormatOptions>) {
         self.cancel();
         if input.is_empty() {
             return;
@@ -69,7 +74,7 @@ impl Worker {
         let _ = self.sender.force_send(Job {
             id,
             input: input.into(),
-            precision,
+            options,
             cancelled,
         });
     }

@@ -142,6 +142,7 @@ fn shift(value: Value, input: &mut &str, subtract: bool) -> Result<Value, Outcom
     let unit = unit(take(input, |c| c.is_ascii_alphabetic()))?;
     *input = input.trim_start();
     let q = Quantity {
+        explicit_time: false,
         magnitude: Number::Exact(if subtract { -amount } else { amount }),
         unit,
     };
@@ -239,6 +240,7 @@ pub(crate) fn evaluate(mut input: &str, ctx: &EvalContext) -> Result<Value, Outc
                 Value::Duration(d) => {
                     let seconds = RBig::from_parts(d.as_nanos().into(), (SECOND as u64).into());
                     let q = Quantity {
+                        explicit_time: false,
                         magnitude: Number::Exact(seconds),
                         unit: Unit::parse("s").unwrap(),
                     };

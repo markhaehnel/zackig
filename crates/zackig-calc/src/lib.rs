@@ -1,3 +1,5 @@
+mod format;
+pub use format::{FormatOptions, Formats, format_value};
 mod eval;
 mod lexer;
 mod number;

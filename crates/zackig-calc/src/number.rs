@@ -38,7 +38,7 @@ impl Number {
         }
     }
 
-    pub(crate) fn rendered(self) -> Result<Self, CalcError> {
+    pub(crate) fn rendered(self, precision: u8) -> Result<Self, CalcError> {
         if let Self::Exact(x) = &self
             && bits(x) > MAX_DIGITS * 3
         {
@@ -46,6 +46,16 @@ impl Number {
             if magnitude >= &*OUTPUT_LIMIT * x.denominator()
                 || &magnitude * &*OUTPUT_LIMIT < *x.denominator()
             {
+                return Err(CalcError::Limit);
+            }
+        }
+        // A magnitude check alone misses leading fractional zeros and
+        // rounding carries. Check the expanded digits on the worker.
+        if !matches!(&self, Self::Exact(x) if x.denominator() == &UBig::ONE) {
+            let (rounded, _) = crate::format::rounded(&self, precision);
+            let exponent = rounded.repr().exponent();
+            let integer = (rounded.digits() as isize + exponent).max(1);
+            if integer - exponent.min(0) > MAX_DIGITS as isize {
                 return Err(CalcError::Limit);
             }
         }

@@ -45,6 +45,10 @@ impl NativeDesktop {
 }
 
 impl Desktop for NativeDesktop {
+    fn copy(&self, text: &str) -> Result<(), crate::ClipboardError> {
+        super::clipboard::copy(self.window, text)
+    }
+
     fn discovery(&self) -> &crate::Discovery {
         &self.discovery
     }

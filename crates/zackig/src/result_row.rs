@@ -9,41 +9,21 @@ use zackig_core::{Modifiers, ROW_HEIGHT, Row, action};
 
 pub(crate) fn render(
     row: &Row,
+    formats: Option<&zackig_calc::Formats>,
     modifiers: Option<Modifiers>,
     selected: bool,
     icon: Option<std::sync::Arc<gpui_kit::RenderImage>>,
     cx: &App,
 ) -> impl IntoElement {
-    use zackig_calc::{CalcError, Number, Value};
+    use zackig_calc::CalcError;
     let (symbol, text) = match row {
         Row::App(app) => ("", app.name.clone()),
-        Row::Calculation(Value::Scalar(Number::Exact(n))) => ("=", n.to_string()),
-        Row::Calculation(Value::Scalar(Number::Approx(n))) => ("≈", n.to_string()),
-        Row::Calculation(Value::Quantity(q)) => {
-            let unit = q.unit.symbol();
-            match &q.magnitude {
-                Number::Exact(n) => ("=", format!("{n} {unit}")),
-                Number::Approx(n) => ("≈", format!("{n} {unit}")),
-            }
-        }
-        Row::Calculation(Value::Clock(clock)) => ("=", clock.to_string()),
-        Row::Calculation(Value::Date(date)) => ("=", date.to_string()),
-        Row::Calculation(Value::Zoned(zoned)) => (
-            "=",
-            format!(
-                "{} {} {} {}",
-                zackig_calc::Clock {
-                    time: zoned.time(),
-                    day_offset: 0
-                },
-                zoned.date(),
-                zoned.time_zone().iana_name().unwrap_or(""),
-                zoned.offset()
-            ),
-        ),
-        Row::Calculation(Value::Duration(duration)) => {
-            let sign = if duration.is_negative() { "−" } else { "" };
-            ("=", format!("{sign}{:#}", duration.abs()))
+        Row::Calculation(_) => {
+            let result = formats.expect("calculation published with formats");
+            (
+                if result.approximate { "≈" } else { "=" },
+                result.display.clone(),
+            )
         }
         Row::Error(error) => (
             "!",
@@ -81,8 +61,13 @@ pub(crate) fn render(
         .when(selected, |view| {
             view.bg(cx.theme().primary)
                 .text_color(cx.theme().primary_foreground)
-                .when_some(modifiers.and_then(|m| action(row, m)), |view, op| {
-                    view.child(div().text_sm().child(op.label()))
-                })
+                .when_some(
+                    modifiers.and_then(|m| {
+                        action(row, m).map(|op| op.label()).or_else(|| {
+                            zackig_core::CopyMode::for_row(row, m).map(|mode| mode.label())
+                        })
+                    }),
+                    |view, label| view.child(div().text_sm().child(label)),
+                )
         })
 }

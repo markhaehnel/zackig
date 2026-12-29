@@ -71,12 +71,14 @@ pub struct Receipt {
 pub enum ActionError {
     Unavailable,
     Failed,
+    Clipboard,
 }
 
 impl ActionError {
     pub fn message(self) -> &'static str {
         match self {
             Self::Unavailable => "App unavailable. Check its location or select another app.",
+            Self::Clipboard => "Clipboard unavailable. Try copying again.",
             Self::Failed => "Action failed. Check the app and try again.",
         }
     }
@@ -110,5 +112,42 @@ impl AppRequest {
             return Err(ActionError::Failed);
         }
         Ok(receipt)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyMode {
+    Plain,
+    Formatted,
+}
+
+impl CopyMode {
+    pub fn for_row(row: &Row, modifiers: Modifiers) -> Option<Self> {
+        if modifiers.primary || !matches!(row, Row::Calculation(_)) {
+            return None;
+        }
+        Some(if modifiers.shift {
+            Self::Formatted
+        } else {
+            Self::Plain
+        })
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Plain => "Copy ↵",
+            Self::Formatted => "Copy Formatted ↵",
+        }
+    }
+    pub fn transfer<E>(
+        self,
+        formats: &zackig_calc::Formats,
+        copy: impl FnOnce(&str) -> Result<(), E>,
+    ) -> Result<crate::Event, ActionError> {
+        let text = match self {
+            Self::Plain => &formats.plain,
+            Self::Formatted => &formats.formatted,
+        };
+        copy(text).map_err(|_| ActionError::Clipboard)?;
+        Ok(crate::Event::Completed { restore: true })
     }
 }
