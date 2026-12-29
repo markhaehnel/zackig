@@ -8,7 +8,7 @@ use std::{
     io,
     time::{Duration, Instant},
 };
-use zackig_core::{Effect, Event, Failure, Session};
+use zackig_core::{Effect, Event, Failure};
 use zackig_platform::{Desktop, Instance, NativeDesktop};
 
 pub fn start(
@@ -61,7 +61,7 @@ impl Drop for Binding {
 }
 
 pub(crate) struct Lifecycle {
-    session: Session,
+    expiry: Option<Task<()>>,
     start: Instant,
     desktop: NativeDesktop,
     binding: Option<Binding>,
@@ -85,7 +85,7 @@ impl Panel {
             .map_err(|e| eprintln!("Shortcut unavailable: {e}"))
             .ok();
         self.lifecycle = Some(Lifecycle {
-            session: Session::default(),
+            expiry: None,
             start: Instant::now(),
             desktop: NativeDesktop::new(window).expect("Expected a native GPUI window"),
             binding,
@@ -93,6 +93,7 @@ impl Panel {
         });
         cx.on_app_quit(|panel, _| {
             panel.lifecycle.take();
+            panel.session.apply(Event::Quit, Duration::ZERO);
             async {}
         })
         .detach();
@@ -105,7 +106,9 @@ impl Panel {
                         .update_in(cx, |panel, window, cx| {
                             let Some(life) = &panel.lifecycle else { return };
                             let event = match state {
-                                HotKeyState::Pressed => Event::Pressed(life.capture()),
+                                HotKeyState::Pressed => {
+                                    Event::Pressed(life.capture(&panel.session))
+                                }
                                 HotKeyState::Released => Event::Released,
                             };
                             panel.dispatch(event, window, cx);
@@ -160,7 +163,7 @@ impl Panel {
 
     fn manual_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(life) = &self.lifecycle else { return };
-        let target = life.capture();
+        let target = life.capture(&self.session);
         self.dispatch(Event::Open(target), window, cx);
         cx.activate(true);
     }
@@ -171,10 +174,43 @@ impl Panel {
         };
         // Escape or the shortcut may race a native focus change. Check
         // before hiding, then let the adapter re-check at restoration.
-        let may_restore = matches!(event, Event::Escape | Event::Pressed(_)) && life.desktop.key();
-        for effect in life.session.apply(event, life.start.elapsed()) {
+        let may_restore = matches!(
+            event,
+            Event::Escape | Event::Pressed(_) | Event::Completed { restore: true }
+        ) && life.desktop.key();
+        let effects = self.session.apply(event, life.start.elapsed());
+        for effect in effects {
+            let Some(life) = &mut self.lifecycle else {
+                break;
+            };
             let result = match effect {
+                Effect::SyncQuery => {
+                    self.sync_query(window, cx);
+                    Ok(())
+                }
+                Effect::SelectAll => {
+                    self.input
+                        .update(cx, |field, cx| field.select_all(window, cx));
+                    Ok(())
+                }
+                Effect::ExpireAt(id, at) => {
+                    let start = life.start;
+                    if start.elapsed() >= at {
+                        self.dispatch(Event::Expire(id), window, cx);
+                    } else {
+                        life.expiry = Some(cx.spawn_in(window, async move |panel, cx| {
+                            while let Some(delay) = at.checked_sub(start.elapsed()) {
+                                cx.background_executor().timer(delay).await;
+                            }
+                            let _ = panel.update_in(cx, |panel, window, cx| {
+                                panel.dispatch(Event::Expire(id), window, cx);
+                            });
+                        }));
+                    }
+                    Ok(())
+                }
                 Effect::Show(id) => {
+                    life.expiry = None;
                     self.input.update(cx, |field, cx| field.focus(window, cx));
                     life.activation =
                         Some(cx.observe_window_activation(window, move |panel, w, cx| {
@@ -201,8 +237,8 @@ impl Panel {
 }
 
 impl Lifecycle {
-    fn capture(&self) -> Option<zackig_core::TargetId> {
-        if self.session.active().is_some() {
+    fn capture(&self, session: &zackig_core::Session) -> Option<zackig_core::TargetId> {
+        if session.active().is_some() {
             None
         } else {
             self.desktop.foreground()

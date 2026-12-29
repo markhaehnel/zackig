@@ -15,6 +15,15 @@ use std::{
 use zackig::{Panel, start};
 use zackig_platform::{Desktop, Instance, NativeDesktop};
 
+#[derive(Clone, Copy)]
+enum Key {
+    Escape,
+    V,
+    I,
+    Right,
+}
+use Key::*;
+
 fn chord() -> HotKey {
     HotKey::new(
         Some(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT),
@@ -72,7 +81,9 @@ fn child() {
                 cx.update(|cx| handle.update(cx, |_, window, cx| {
                     let desktop = NativeDesktop::new(window).unwrap();
                     match cmd.as_str() {
-                        "status" => println!("status {} {} {}", desktop.visible(), desktop.key(), panel.read(cx).query() == "v"),
+                        "status" => println!("status {} {} {}", desktop.visible(), desktop.key(), match panel.read(cx).query().as_str() {
+                            "" => "empty", "v" => "first", "vi" => "continued", "i" => "replaced", _ => "other",
+                        }),
                         "activate" if !resident => { cx.activate(true); window.activate_window(); }
                         #[cfg(target_os = "macos")]
                         "raise" if !resident => native::raise(window),
@@ -199,17 +210,23 @@ fn exercise() {
     }
     a.toggle();
     panel.expect(FRONT);
-    native::key(pid, false);
-    panel.expect("status true true true");
-    native::key(pid, true);
+    native::key(pid, V);
+    panel.expect("status true true first");
+    native::key(pid, Escape);
     panel.expect(HIDDEN);
     a.expect(FRONT);
     // All subsequent Windows activations must work without the test grant.
     a.toggle();
+    panel.expect("status true true first");
+    native::key(pid, Right);
+    native::key(pid, I);
+    panel.expect("status true true continued");
     panel.toggle();
     panel.expect(HIDDEN);
     a.toggle();
-    panel.expect(FRONT);
+    panel.expect("status true true continued");
+    native::key(pid, I);
+    panel.expect("status true true replaced");
     #[cfg(target_os = "macos")]
     {
         b.send("raise");
@@ -222,17 +239,30 @@ fn exercise() {
     for _ in 0..3 {
         b.toggle();
         panel.expect(FRONT);
-        native::key(pid, true);
+        native::key(pid, Escape);
         panel.expect(HIDDEN);
         b.expect(FRONT);
     }
+    println!("Checking hidden field expiry");
+    thread::sleep(Duration::from_secs(29));
+    panel.expect("status false false replaced");
+    panel.expect("status false false empty");
+    // Re-establish the foreground witness after the long idle interval.
+    b.send("activate");
+    b.expect(FRONT);
+    b.toggle();
+    panel.expect("status true true empty");
+    native::key(pid, V);
+    panel.expect("status true true first");
+    native::key(pid, Escape);
+    panel.expect(HIDDEN);
     panel.quit(0);
     let manager = GlobalHotKeyManager::new().unwrap();
     manager.register(chord()).unwrap();
     let mut conflict = Probe::ready("conflict", 0, dir);
     println!("Checking first manual open");
     conflict.expect(FRONT);
-    native::key(conflict.child.id(), true);
+    native::key(conflict.child.id(), Escape);
     conflict.expect(HIDDEN);
     println!("Checking second manual open");
     Probe::spawn("resident", 0, dir).quit(2);
@@ -240,7 +270,7 @@ fn exercise() {
     conflict.quit(0);
     manager.unregister(chord()).unwrap();
     println!(
-        "Passed first edit, Escape, toggle, outside click, three repeats, duplicate rejection, unregistration and conflict recovery"
+        "Passed first edit, replacement, Right, hidden expiry, Escape, toggle, outside click, three repeats, duplicate rejection, unregistration and conflict recovery"
     );
 }
 
@@ -283,10 +313,19 @@ mod native {
         }
     }
 
-    pub fn key(pid: u32, escape: bool) {
+    pub fn key(pid: u32, key: super::Key) {
         for down in [true, false] {
-            let event =
-                CGEvent::new_keyboard_event(source(), if escape { 53 } else { 9 }, down).unwrap();
+            let event = CGEvent::new_keyboard_event(
+                source(),
+                match key {
+                    super::Escape => 53,
+                    super::V => 9,
+                    super::I => 34,
+                    super::Right => 124,
+                },
+                down,
+            )
+            .unwrap();
             event.set_flags(CGEventFlags::empty());
             event.post_to_pid(pid as i32);
         }
@@ -372,9 +411,14 @@ mod native {
         }
     }
 
-    pub fn key(pid: u32, escape: bool) {
+    pub fn key(pid: u32, key: super::Key) {
         let hwnd = foreground(pid);
-        let key = if escape { VK_ESCAPE } else { VK_V };
+        let key = match key {
+            super::Escape => VK_ESCAPE,
+            super::V => VK_V,
+            super::I => VK_I,
+            super::Right => VK_RIGHT,
+        };
         // SAFETY: address the verified launcher directly. No global typing.
         unsafe {
             assert_ne!(PostMessageW(hwnd, WM_KEYDOWN, key as usize, 1), 0);

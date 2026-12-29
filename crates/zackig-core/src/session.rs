@@ -1,3 +1,4 @@
+use crate::{Direction, History};
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -23,6 +24,9 @@ pub enum Event {
     Blur(Activation),
     TargetGone(TargetId),
     Failed(Failure),
+    Completed { restore: bool },
+    Expire(Activation),
+    Quit,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,10 +34,16 @@ pub enum Effect {
     Show(Activation),
     Hide,
     Restore(TargetId),
+    SelectAll,
+    SyncQuery,
+    ExpireAt(Activation, Duration),
 }
 
-#[derive(Default)]
 pub struct Session {
+    query: String,
+    history: History,
+    timeout: Duration,
+    expiry: Option<(Activation, Duration)>,
     generation: u64,
     active: Option<Activation>,
     target: Option<TargetId>,
@@ -41,35 +51,92 @@ pub struct Session {
     pending_hide: Option<(Activation, Option<TargetId>)>,
 }
 
+impl Default for Session {
+    fn default() -> Self {
+        Self::new(Duration::from_secs(30), History::MAX_SIZE)
+    }
+}
+
 impl Session {
+    pub fn new(timeout: Duration, history_size: usize) -> Self {
+        Self {
+            query: String::new(),
+            history: History::new(history_size),
+            timeout,
+            expiry: None,
+            generation: 0,
+            active: None,
+            target: None,
+            pressed: false,
+            pending_hide: None,
+        }
+    }
+
+    pub fn edit(&mut self, query: String) {
+        self.history.exit();
+        self.query = query;
+    }
+
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
+    pub fn navigate(&mut self, direction: Direction) -> bool {
+        if self.active.is_none() || (!self.query.is_empty() && !self.history.browsing()) {
+            return false;
+        }
+        let Some(query) = self.history.step(direction) else {
+            return false;
+        };
+        query.clone_into(&mut self.query);
+        true
+    }
+
     pub fn active(&self) -> Option<Activation> {
         self.active
     }
 
-    pub fn apply(&mut self, event: Event, _now: Duration) -> Vec<Effect> {
+    pub fn apply(&mut self, event: Event, now: Duration) -> Vec<Effect> {
         // Native hide is synchronous. Only its immediate failure can undo
         // this dismissal. Any intervening event commits it.
         let pending = self.pending_hide.take();
         match event {
             Event::Failed(Failure::Hide) => {
                 if let Some((id, target)) = pending {
+                    self.expiry = None;
                     self.active = Some(id);
                     self.target = target;
                 }
+            }
+            Event::Quit => *self = Self::default(),
+            Event::Completed { restore } if self.active.is_some() => {
+                self.history.record(std::mem::take(&mut self.query));
+                let mut effects = vec![Effect::SyncQuery];
+                effects.extend(self.dismiss(restore, now));
+                return effects;
+            }
+            Event::Expire(id)
+                if self
+                    .expiry
+                    .is_some_and(|(owner, at)| id == owner && now >= at) =>
+            {
+                self.expiry = None;
+                self.query.clear();
+                return vec![Effect::SyncQuery];
             }
             Event::Pressed(_) if self.pressed => return vec![],
             Event::Pressed(target) => {
                 self.pressed = true;
                 if self.active.is_some() {
-                    return self.dismiss(true);
+                    return self.dismiss(true, now);
                 }
-                return self.open(target);
+                return self.open(target, now);
             }
             Event::Released => self.pressed = false,
-            Event::Open(target) if self.active.is_none() => return self.open(target),
-            Event::Escape if self.active.is_some() => return self.dismiss(true),
+            Event::Open(target) if self.active.is_none() => return self.open(target, now),
+            Event::Escape if self.active.is_some() => return self.dismiss(true, now),
             Event::Blur(id) | Event::Failed(Failure::Show(id)) if self.active == Some(id) => {
-                return self.dismiss(false);
+                return self.dismiss(false, now);
             }
             Event::TargetGone(id) if self.target == Some(id) => self.target = None,
             _ => {}
@@ -77,18 +144,31 @@ impl Session {
         vec![]
     }
 
-    fn open(&mut self, target: Option<TargetId>) -> Vec<Effect> {
+    fn open(&mut self, target: Option<TargetId>, now: Duration) -> Vec<Effect> {
         self.generation += 1;
         let id = Activation(self.generation);
         self.active = Some(id);
         self.target = target;
-        vec![Effect::Show(id)]
+        self.history.exit();
+        match self.expiry.take() {
+            Some((_, at)) if now >= at => {
+                self.query.clear();
+                vec![Effect::SyncQuery, Effect::Show(id)]
+            }
+            Some(_) => vec![Effect::SelectAll, Effect::Show(id)],
+            None => vec![Effect::Show(id)],
+        }
     }
 
-    fn dismiss(&mut self, restore: bool) -> Vec<Effect> {
+    fn dismiss(&mut self, restore: bool, now: Duration) -> Vec<Effect> {
         let prior = self.target.take();
         self.pending_hide = self.active.take().map(|id| (id, prior));
         let mut effects = vec![Effect::Hide];
+        if let Some((id, _)) = self.pending_hide.filter(|_| !self.query.is_empty()) {
+            let at = now.saturating_add(self.timeout);
+            self.expiry = Some((id, at));
+            effects.push(Effect::ExpireAt(id, at));
+        }
         if let Some(target) = prior.filter(|_| restore) {
             effects.push(Effect::Restore(target));
         }
@@ -100,6 +180,103 @@ impl Session {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    use crate::Direction::{Down, Up};
+
+    fn editing(mut s: Session, query: &str) -> Session {
+        s.apply(Event::Open(None), Duration::ZERO);
+        s.edit(query.to_owned());
+        s
+    }
+
+    #[test]
+    fn retention_boundary() {
+        let reopen = |seconds| {
+            let mut s = editing(Session::default(), "vi");
+            s.apply(Event::Escape, Duration::ZERO);
+            let effects = s.apply(Event::Open(None), Duration::from_secs(seconds));
+            assert_eq!(effects.contains(&Effect::SelectAll), seconds < 30);
+            s.query().to_owned()
+        };
+        assert_eq!(reopen(29), "vi");
+        assert_eq!(reopen(30), "");
+    }
+
+    #[test]
+    fn stale_expiry_cannot_clear_a_new_draft() {
+        let mut s = editing(Session::default(), "vi");
+        let first = s.active().unwrap();
+        s.apply(Event::Escape, Duration::ZERO);
+        s.apply(Event::Open(None), Duration::from_secs(10));
+        s.edit("vim".into());
+        let next = s.active().unwrap();
+        s.apply(Event::Blur(next), Duration::from_secs(20));
+        for (id, seconds) in [(first, 30), (next, 49), (first, 50)] {
+            assert!(
+                s.apply(Event::Expire(id), Duration::from_secs(seconds))
+                    .is_empty()
+            );
+            assert_eq!(s.query(), "vim");
+        }
+        assert_eq!(
+            s.apply(Event::Expire(next), Duration::from_secs(50)),
+            [Effect::SyncQuery]
+        );
+        assert_eq!(s.query(), "");
+    }
+
+    #[test]
+    fn only_confirmed_actions_enter_history_and_edits_exit_it() {
+        let mut s = editing(Session::default(), "one");
+        let zero = Duration::ZERO;
+        s.apply(Event::Completed { restore: true }, zero);
+        assert_eq!(s.query(), "");
+        s.apply(Event::Open(None), zero);
+        s.edit("two".into());
+        s.apply(Event::Completed { restore: false }, zero);
+        s.apply(Event::Open(None), zero);
+        s.edit("unfinished".into());
+        s.apply(Event::Escape, zero);
+        s.apply(Event::Failed(Failure::Hide), zero);
+        assert_eq!(s.query(), "unfinished");
+        assert!(!s.navigate(Up));
+        s.edit(String::new());
+        assert!(s.navigate(Up));
+        assert_eq!(s.query(), "two");
+        assert!(s.navigate(Up));
+        assert_eq!(s.query(), "one");
+        assert!(s.navigate(Down));
+        assert_eq!(s.query(), "two");
+        assert!(s.navigate(Down));
+        assert_eq!(s.query(), "");
+        assert!(s.navigate(Up));
+        s.edit("two!".into());
+        assert!(!s.navigate(Up));
+        s.apply(Event::Escape, zero);
+        s.apply(Event::Quit, zero);
+        s.apply(Event::Open(None), zero);
+        assert_eq!(s.query(), "");
+        assert!(!s.navigate(Up));
+    }
+
+    #[test]
+    fn retention_settings_are_independent() {
+        let zero = Duration::ZERO;
+        for (timeout, count) in [(0, 50), (30, 0)] {
+            let mut s = editing(Session::new(Duration::from_secs(timeout), count), "done");
+            s.apply(Event::Completed { restore: false }, zero);
+            s.apply(Event::Open(None), zero);
+            s.edit("vi".into());
+            s.apply(Event::Escape, zero);
+            s.apply(Event::Failed(Failure::Hide), zero);
+            assert_eq!(s.query(), "vi");
+            s.apply(Event::Escape, zero);
+            s.apply(Event::Open(None), zero);
+            assert_eq!(s.query(), if timeout == 0 { "" } else { "vi" });
+            s.edit(String::new());
+            assert_eq!(s.navigate(Up), count > 0);
+        }
+    }
 
     #[test]
     fn stale_blur() {
