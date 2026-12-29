@@ -1,3 +1,4 @@
+use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::time::Duration;
@@ -85,12 +86,31 @@ impl<T: Transport + Sync> RateSource for Frankfurter<T> {
         let bytes = self.0.get(URL).await?;
         let quotes: Vec<Quote> = serde_json::from_slice(&bytes).map_err(|_| FeedError::Invalid)?;
         let mut rows = Vec::new();
+        let mut saw_identity = false;
         for row in quotes {
             if row.base != "EUR" {
                 return Err(FeedError::Invalid);
             }
-            // Frankfurter also publishes non-currency assets.
-            if Code::parse(row.quote).is_some() {
+            // Frankfurter may include the base itself. RateTable supplies
+            // it implicitly, so validate the exact decimal before omitting it.
+            if row.quote.eq_ignore_ascii_case(row.base) {
+                let rate = row.rate.get();
+                let date: Date = row.date.parse().map_err(|_| FeedError::Invalid)?;
+                let is_one = rate == "1"
+                    || rate
+                        .strip_prefix("1.")
+                        .is_some_and(|s| s.bytes().all(|b| b == b'0'));
+                if saw_identity
+                    || !is_one
+                    || rate.len() > 64
+                    || row.date != date.to_string()
+                    || date > Timestamp::now().to_zoned(TimeZone::UTC).date()
+                {
+                    return Err(FeedError::Invalid);
+                }
+                saw_identity = true;
+            } else if Code::parse(row.quote).is_some() {
+                // Skip non-currency assets outside the calculator vocabulary.
                 rows.push((row.quote, row.rate.get(), row.date));
             }
         }

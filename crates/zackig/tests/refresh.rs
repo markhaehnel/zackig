@@ -203,3 +203,25 @@ fn transport_diagnostics_preserve_only_error_categories() {
         assert_eq!(reply.unwrap_err(), failure);
     }
 }
+
+#[test]
+fn validate_and_omit_optional_eur_identity() {
+    let calls = Mutex::new(Vec::new());
+    let parse = |extra: &str| {
+        let json =
+            format!(r#"[{{"date":"2026-03-13","base":"EUR","quote":"USD","rate":1.25}},{extra}]"#);
+        futures_lite::future::block_on(Frankfurter(Fake(&calls, json.as_bytes())).fetch())
+    };
+    let identity = r#"{"date":"2026-03-13","base":"EUR","quote":"EUR","rate":1.0}"#;
+    for rate in ["1", "1.0", "1.000"] {
+        let table = parse(&identity.replace("1.0", rate)).unwrap();
+        assert_eq!(table.rows().count(), 1);
+        assert_eq!(table.rows().next().unwrap().0.as_str(), "USD");
+    }
+    for rate in ["0", "-1", "1.000000000000000001", "10", r#""1.0""#] {
+        assert!(parse(&identity.replace("1.0", rate)).is_err());
+    }
+    assert!(parse(&format!("{identity},{identity}")).is_err());
+    assert!(parse(&identity.replace("2026-03-13", "2026-02-29")).is_err());
+    assert!(parse(&identity.replace("2026-03-13", "9999-12-31")).is_err());
+}
