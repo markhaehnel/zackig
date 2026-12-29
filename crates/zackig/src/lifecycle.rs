@@ -154,8 +154,7 @@ impl Panel {
                     Duration::from_secs(config.restore_timeout_seconds.into()),
                     config.history_size,
                 );
-                let display = config.display;
-                self.configure_panel(display, theme, window, cx);
+                self.configure_panel(config, theme, window, cx);
                 if let Some((id, at)) = deadline {
                     self.expire_at(id, at, window, cx);
                 }

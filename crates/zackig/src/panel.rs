@@ -7,13 +7,15 @@ use gpui_kit::{
     px,
 };
 
-use crate::result_row::{Row, fixtures};
-use zackig_core::{Direction, Display, FIELD_HEIGHT, Session};
+use crate::result_row::Row;
+use std::time::{SystemTime, UNIX_EPOCH};
+use zackig_core::{Catalog, Config, Direction, Display, FIELD_HEIGHT, Search, Session};
 
 pub struct Panel {
     pub(crate) display: Display,
     theme: Option<ThemeMode>,
     pub(crate) rows: Vec<Row>,
+    search: Search,
     selected: usize,
     scroll: ScrollHandle,
     pub(crate) lifecycle: Option<crate::lifecycle::Lifecycle>,
@@ -45,6 +47,7 @@ impl Panel {
             display: Display::Primary,
             theme: None,
             rows: Vec::new(),
+            search: Search::default(),
             selected: 0,
             scroll: ScrollHandle::new(),
             lifecycle: None,
@@ -56,12 +59,15 @@ impl Panel {
     /// None follows the system. Display changes apply on the next activation.
     pub fn configure_panel(
         &mut self,
-        display: Display,
+        config: &Config,
         theme: Option<ThemeMode>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.display = display;
+        self.display = config.display;
+        self.search.configure(config);
+        self.refresh_results();
+        cx.notify();
         self.theme = theme;
         match theme {
             Some(mode) => Theme::change(mode, Some(window), cx),
@@ -69,9 +75,24 @@ impl Panel {
         }
     }
 
+    pub fn set_catalog(&mut self, catalog: Catalog, cx: &mut Context<Self>) {
+        self.search.replace_catalog(catalog);
+        self.refresh_results();
+        cx.notify();
+    }
+
     fn refresh_results(&mut self) {
         let old = self.rows.len();
-        self.rows = fixtures(self.session.query());
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        self.rows = self
+            .search
+            .rank(self.session.query(), now)
+            .into_iter()
+            .filter_map(|id| self.search.get(&id).cloned().map(Row))
+            .collect();
         self.selected = 0;
         self.scroll.scroll_to_item(0);
         if old != self.rows.len() {
@@ -186,6 +207,10 @@ impl Render for Panel {
 }
 
 #[cfg(test)]
+#[path = "../tests/fixtures/mod.rs"]
+mod fixtures;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use gpui::TestAppContext;
@@ -200,6 +225,7 @@ mod tests {
         let (_, cx) = cx.add_window_view(|window, cx| {
             let view = cx.new(|cx| {
                 let mut panel = Panel::new(window, cx);
+                panel.set_catalog(fixtures::catalog(), cx);
                 panel.session.apply(Event::Open(None), Duration::ZERO);
                 panel
             });
@@ -211,7 +237,15 @@ mod tests {
             assert_eq!(cx.theme().mode, ThemeMode::from(window.appearance()));
             for mode in [Some(ThemeMode::Dark), Some(ThemeMode::Light), None] {
                 panel.update(cx, |panel, cx| {
-                    panel.configure_panel(Display::Cursor, mode, window, cx)
+                    panel.configure_panel(
+                        &Config {
+                            display: Display::Cursor,
+                            ..Config::default()
+                        },
+                        mode,
+                        window,
+                        cx,
+                    )
                 });
                 assert_eq!(
                     cx.theme().mode,
@@ -229,10 +263,27 @@ mod tests {
             assert_eq!(panel.selected, 9);
             assert_eq!(panel.query(), "v");
         });
-        cx.simulate_input("im");
+        cx.simulate_input("i");
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.rows.len(), 10);
+            assert_eq!(panel.selected, 0);
+        });
+        cx.simulate_input("m");
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.rows[0].0.name, "Vim");
+            assert_eq!(panel.rows[1].0.name, "Virtual Machines");
+        });
+        cx.simulate_keystrokes("backspace backspace s");
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.rows[0].0.name, "Visual Studio");
+            assert_eq!(panel.rows[1].0.name, "Visual Studio Code");
+        });
+        cx.simulate_input("c");
         panel.read_with(cx, |panel, _| {
             assert_eq!(panel.selected, 0);
-            assert_eq!(panel.rows.len(), 1);
+            assert_eq!(panel.rows.len(), 2);
+            assert_eq!(panel.rows[1].0.name, "Version Control");
+            assert_eq!(panel.rows[0].0.name, "Visual Studio Code");
         });
     }
 

@@ -7,3 +7,7 @@ mod layout;
 pub use layout::*;
 mod config;
 pub use config::*;
+mod catalog;
+pub use catalog::*;
+mod search;
+pub use search::*;

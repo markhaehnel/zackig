@@ -1,5 +1,6 @@
 //! Opt-in desktop test. A custom harness keeps AppKit on each child's main thread.
 //! Only the test executable knows how to accept probe commands.
+mod fixtures;
 use global_hotkey::{
     GlobalHotKeyManager,
     hotkey::{Code, HotKey, Modifiers},
@@ -84,6 +85,9 @@ fn child() {
         cx.spawn(async move |cx| {
             let (handle, panel) = task.await.unwrap();
             cx.update(|cx| handle.update(cx, |_, _, cx| {
+                if resident {
+                    panel.update(cx, |panel, cx| panel.set_catalog(fixtures::catalog(), cx));
+                }
                 assert_eq!(panel.read(cx).shortcut_registered(), role == "resident", "Unexpected test shortcut registration");
                 println!("ready");
             }).unwrap());
