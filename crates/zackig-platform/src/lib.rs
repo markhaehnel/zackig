@@ -9,14 +9,21 @@ use zackig_core::{Activation, Display, Failure, TargetId, WorkArea};
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-use macos::window;
+use macos::{catalog, window};
 #[cfg(windows)]
 mod windows;
 pub use window::NativeDesktop;
 #[cfg(windows)]
-use windows::window;
+use windows::{catalog, window};
 
 pub trait Desktop {
+    fn discovery(&self) -> &Discovery;
+    fn scan(&self, paths: &[PathBuf]) -> Result<Catalog, ScanError> {
+        self.discovery().scan(paths)
+    }
+    fn icon(&self, id: &AppId) -> Option<IconBytes> {
+        self.discovery().icon(id)
+    }
     fn work_area(&self, mode: Display, prior: Option<TargetId>) -> WorkArea;
     fn foreground(&self) -> Option<TargetId>;
     fn show(&self, id: Activation) -> Result<(), Failure>;
@@ -117,3 +124,174 @@ mod tests {
 pub use macos::resident::{ShortcutManager, open_config, owns_login, set_login};
 #[cfg(windows)]
 pub use windows::resident::{open_config, owns_login, set_login};
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    sync::RwLock,
+};
+use zackig_core::{AppEntry, AppId, Catalog};
+
+#[derive(Debug)]
+pub struct ScanError;
+
+/// Top-down BGRA for GPUI.
+pub struct IconBytes {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Target {
+    File(PathBuf),
+    Package(String),
+}
+
+/// Collect validated native registrations in source priority order.
+/// Two paths can identify one app, or two sources can identify one path.
+#[derive(Default)]
+pub struct Registrations {
+    entries: BTreeMap<AppId, (AppEntry, Target)>,
+    paths: BTreeSet<PathBuf>,
+}
+
+impl Registrations {
+    fn insert(&mut self, id: AppId, name: &str, target: Target) {
+        let can_reveal = matches!(target, Target::File(_));
+        self.entries.entry(id.clone()).or_insert_with(|| {
+            (
+                AppEntry {
+                    id,
+                    name: name.to_owned(),
+                    can_reveal,
+                },
+                target,
+            )
+        });
+    }
+    pub fn package(&mut self, id: &str, name: &str) {
+        self.insert(
+            AppId(format!("package:{id}")),
+            name,
+            Target::Package(id.into()),
+        )
+    }
+    pub fn bundle(&mut self, path: PathBuf, name: &str, bundle_id: Option<&str>) {
+        let fallback = AppId(format!("path:{}", path.display()));
+        let native = bundle_id.filter(|s| !s.is_empty());
+        // A later native registration can upgrade an earlier path-only one.
+        if !self.paths.insert(path.clone())
+            && (native.is_none() || self.entries.remove(&fallback).is_none())
+        {
+            return;
+        }
+        let id = native
+            .map(|id| AppId(format!("bundle:{id}")))
+            .unwrap_or(fallback);
+        self.insert(id, name, Target::File(path));
+    }
+    pub fn executable(&mut self, path: PathBuf, name: &str) {
+        self.bundle(path, name, None)
+    }
+    pub fn shortcut(&mut self, path: &Path, name: &str, arguments: &str) {
+        if !arguments.is_empty()
+            || !path
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("exe"))
+        {
+            return;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            return;
+        };
+        if matches!(
+            stem.to_ascii_lowercase().as_str(),
+            "cmd"
+                | "powershell"
+                | "powershell_ise"
+                | "pwsh"
+                | "wscript"
+                | "cscript"
+                | "mshta"
+                | "rundll32"
+                | "regsvr32"
+                | "wsl"
+                | "bash"
+                | "sh"
+                | "conhost"
+                | "explorer"
+        ) {
+            return;
+        }
+        self.executable(path.to_owned(), name)
+    }
+    pub fn catalog(&self) -> Catalog {
+        Catalog::new(self.entries.values().map(|(entry, _)| entry.clone()))
+    }
+}
+
+/// A worker builds its own target map. Publish the entire Discovery with
+/// the matching catalog only after the UI accepts the scan generation.
+#[derive(Default)]
+pub struct Discovery(RwLock<BTreeMap<AppId, Target>>);
+
+impl Discovery {
+    pub fn scan(&self, paths: &[PathBuf]) -> Result<Catalog, ScanError> {
+        self.collect(paths, true)
+    }
+    pub fn scan_roots(&self, paths: &[PathBuf]) -> Result<Catalog, ScanError> {
+        self.collect(paths, false)
+    }
+    pub fn valid_root(path: &Path) -> bool {
+        #[cfg(windows)]
+        if !catalog::local(path) {
+            return false;
+        }
+        path.is_absolute()
+            && path
+                .canonicalize()
+                .is_ok_and(|root| root.parent().is_some() && root.is_dir())
+    }
+    pub fn standard_roots() -> Vec<PathBuf> {
+        catalog::roots()
+    }
+    fn collect(&self, paths: &[PathBuf], installed: bool) -> Result<Catalog, ScanError> {
+        let apps = catalog::scan(paths, installed)?;
+        let catalog = apps.catalog();
+        *self.0.write().unwrap() = apps
+            .entries
+            .into_iter()
+            .map(|(id, (_, target))| (id, target))
+            .collect();
+        Ok(catalog)
+    }
+    pub fn target(&self, id: &AppId) -> Option<Target> {
+        self.0.read().unwrap().get(id).cloned()
+    }
+    pub fn icon(&self, id: &AppId) -> Option<IconBytes> {
+        catalog::icon(self.target(id)?)
+    }
+}
+
+fn visit(root: &Path, mut inspect: impl FnMut(&Path) -> bool) -> Result<(), ScanError> {
+    if !Discovery::valid_root(root) {
+        return Err(ScanError);
+    }
+    let mut walk = walkdir::WalkDir::new(root.canonicalize().map_err(|_| ScanError)?)
+        .sort_by_file_name()
+        .follow_root_links(false)
+        .into_iter();
+    while let Some(entry) = walk.next() {
+        match entry {
+            Ok(entry) if !entry.path_is_symlink() => {
+                if inspect(entry.path()) && entry.file_type().is_dir() {
+                    walk.skip_current_dir();
+                }
+            }
+            Err(error) if error.depth() == 0 => return Err(ScanError),
+            _ => {}
+        }
+    }
+    Ok(())
+}

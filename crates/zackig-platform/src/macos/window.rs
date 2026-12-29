@@ -26,6 +26,7 @@ pub(crate) fn session_id() -> io::Result<u32> {
 }
 
 pub struct NativeDesktop {
+    pub discovery: std::sync::Arc<crate::Discovery>,
     pub(super) window: Retained<NSWindow>,
     app: Retained<NSApplication>,
     targets: Targets<Retained<NSRunningApplication>>,
@@ -44,11 +45,15 @@ impl NativeDesktop {
             window,
             app,
             targets: Targets::new(),
+            discovery: Default::default(),
         })
     }
 }
 
 impl Desktop for NativeDesktop {
+    fn discovery(&self) -> &crate::Discovery {
+        &self.discovery
+    }
     fn work_area(
         &self,
         mode: zackig_core::Display,

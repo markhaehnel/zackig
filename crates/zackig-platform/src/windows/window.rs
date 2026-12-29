@@ -25,6 +25,7 @@ pub(super) fn owner(window: HWND) -> u32 {
 }
 
 pub struct NativeDesktop {
+    pub discovery: std::sync::Arc<crate::Discovery>,
     pub(super) window: HWND,
     targets: Targets<(HWND, u32)>,
 }
@@ -38,11 +39,15 @@ impl NativeDesktop {
         Some(Self {
             window,
             targets: Targets::new(),
+            discovery: Default::default(),
         })
     }
 }
 
 impl Desktop for NativeDesktop {
+    fn discovery(&self) -> &crate::Discovery {
+        &self.discovery
+    }
     fn work_area(
         &self,
         mode: zackig_core::Display,

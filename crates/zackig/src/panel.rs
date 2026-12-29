@@ -9,13 +9,15 @@ use gpui_kit::{
 
 use crate::result_row::Row;
 use std::time::{SystemTime, UNIX_EPOCH};
-use zackig_core::{Catalog, Config, Direction, Display, FIELD_HEIGHT, Search, Session};
+use zackig_core::{Catalog, Config, Direction, Display, FIELD_HEIGHT, Session};
 
 pub struct Panel {
     pub(crate) display: Display,
     theme: Option<ThemeMode>,
     pub(crate) rows: Vec<Row>,
-    search: Search,
+    pub(crate) index: crate::Index,
+    pub(crate) discover: bool,
+    pub(crate) monitor: Option<crate::index::Monitor>,
     selected: usize,
     scroll: ScrollHandle,
     pub(crate) lifecycle: Option<crate::lifecycle::Lifecycle>,
@@ -47,7 +49,9 @@ impl Panel {
             display: Display::Primary,
             theme: None,
             rows: Vec::new(),
-            search: Search::default(),
+            index: crate::Index::default(),
+            discover: false,
+            monitor: None,
             selected: 0,
             scroll: ScrollHandle::new(),
             lifecycle: None,
@@ -65,7 +69,7 @@ impl Panel {
         cx: &mut Context<Self>,
     ) {
         self.display = config.display;
-        self.search.configure(config);
+        self.index.search.configure(config);
         self.refresh_results();
         cx.notify();
         self.theme = theme;
@@ -76,9 +80,20 @@ impl Panel {
     }
 
     pub fn set_catalog(&mut self, catalog: Catalog, cx: &mut Context<Self>) {
-        self.search.replace_catalog(catalog);
+        self.index.search.replace_catalog(catalog);
         self.refresh_results();
         cx.notify();
+    }
+
+    pub(crate) fn refresh_catalog(&mut self) {
+        let previous = self.rows.get(self.selected).map(|row| row.0.id.clone());
+        self.refresh_results();
+        if let Some(id) = previous
+            && let Some(i) = self.rows.iter().position(|row| row.0.id == id)
+        {
+            self.selected = i;
+            self.scroll.scroll_to_item(i);
+        }
     }
 
     fn refresh_results(&mut self) {
@@ -88,10 +103,11 @@ impl Panel {
             .unwrap_or_default()
             .as_secs() as i64;
         self.rows = self
+            .index
             .search
             .rank(self.session.query(), now)
             .into_iter()
-            .filter_map(|id| self.search.get(&id).cloned().map(Row))
+            .filter_map(|id| self.index.search.get(&id).cloned().map(Row))
             .collect();
         self.selected = 0;
         self.scroll.scroll_to_item(0);
@@ -116,6 +132,7 @@ impl Panel {
 
 impl Render for Panel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.load_icons(self.scroll.top_item(), cx);
         div()
             .capture_key_down(
                 cx.listener(|panel, event: &gpui_kit::KeyDownEvent, window, cx| {
@@ -195,12 +212,9 @@ impl Render for Panel {
                         .flex_col()
                         .overflow_y_scroll()
                         .track_scroll(&self.scroll)
-                        .children(
-                            self.rows
-                                .iter()
-                                .enumerate()
-                                .map(|(i, row)| row.render(i == self.selected, cx)),
-                        ),
+                        .children(self.rows.iter().enumerate().map(|(i, row)| {
+                            row.render(i == self.selected, self.index.icon(&row.0.id), cx)
+                        })),
                 )
             })
     }

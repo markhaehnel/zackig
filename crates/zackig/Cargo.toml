@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+image = { version = "0.25", default-features = false }
 dirs = "6"
 notify = "9"
 tray-icon = { version = "0.29", default-features = false }
@@ -27,6 +28,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["NSWind
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSGeometry"] }
 
 [target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.62", features = ["Win32_UI_Shell", "Win32_System_Com"] }
 windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
 
 [[test]]

@@ -16,10 +16,28 @@ use zackig_core::{Appearance, Diagnostic, Shortcut};
 use zackig_core::{Effect, Event, Failure};
 use zackig_platform::{Desktop, Instance, NativeDesktop};
 
+/// Isolated desktop harness. Never enumerate the user's apps.
 pub fn start(
     cx: &mut App,
     instance: Instance,
     file: ConfigFile,
+) -> Task<gpui_kit::Result<(AnyWindowHandle, Entity<Panel>)>> {
+    open(cx, instance, file, false)
+}
+
+pub fn start_resident(
+    cx: &mut App,
+    instance: Instance,
+    file: ConfigFile,
+) -> Task<gpui_kit::Result<(AnyWindowHandle, Entity<Panel>)>> {
+    open(cx, instance, file, true)
+}
+
+fn open(
+    cx: &mut App,
+    instance: Instance,
+    file: ConfigFile,
+    discover: bool,
 ) -> Task<gpui_kit::Result<(AnyWindowHandle, Entity<Panel>)>> {
     #[cfg(target_os = "macos")]
     cx.set_activation_policy(gpui_kit::ActivationPolicy::Accessory);
@@ -41,6 +59,7 @@ pub fn start(
         cx.new(|cx| {
             let mut panel = Panel::new(window, cx);
             panel.install(instance, file, ready, window, cx);
+            panel.discover = discover;
             panel
         })
     });
@@ -88,7 +107,7 @@ fn tray(tx: async_channel::Sender<String>) -> gpui_kit::Result<tray_icon::TrayIc
 pub(crate) struct Lifecycle {
     expiry: Option<Task<()>>,
     start: Instant,
-    desktop: NativeDesktop,
+    pub(crate) desktop: NativeDesktop,
     area: Option<zackig_core::WorkArea>,
     binding: Option<Shortcut>,
     reloads: std::rc::Rc<Reloads<NativeSettings>>,
@@ -166,6 +185,9 @@ impl Panel {
                 );
                 life.diagnostic = Some(error);
             }
+        }
+        if self.discover {
+            self.monitor(&runtime.config().additional_paths, cx);
         }
         cx.notify();
     }

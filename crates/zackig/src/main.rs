@@ -16,7 +16,7 @@ fn main() -> std::io::Result<()> {
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx| {
             gpui_kit::init(cx);
-            let task = zackig::start(cx, instance, config);
+            let task = zackig::start_resident(cx, instance, config);
             cx.spawn(async move |cx| {
                 if let Err(error) = task.await {
                     eprintln!("Cannot open Zackig: {error}");
