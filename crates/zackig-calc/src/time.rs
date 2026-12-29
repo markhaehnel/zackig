@@ -221,6 +221,13 @@ pub(crate) fn evaluate(mut input: &str, ctx: &EvalContext) -> Result<Value, Outc
             return Err(Outcome::Incomplete);
         }
         value = match op {
+            "to" if matches!(value, Value::Clock(_) | Value::Zoned(_))
+                && input.len() <= 2
+                && input.bytes().all(|b| b.is_ascii_digit())
+                && matches!(input.parse::<u8>(), Ok(0..=23)) =>
+            {
+                return Err(Outcome::Incomplete);
+            }
             "to" | "-" if starts_clock(input) => {
                 difference(value, clock(&mut input, ctx)?, op == "to")?
             }

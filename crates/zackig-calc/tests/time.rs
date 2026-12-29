@@ -118,12 +118,16 @@ fn incomplete_and_invalid_time_inputs() {
         "08:00 Berlin i",
         "08:00 Berlin in New",
         "08:00 t",
+        "08:00 to 1",
+        "08:00 to 17",
+        "08:00 Berlin to 17",
         "today + 1",
     ] {
         assert_eq!(calc(input), Outcome::Incomplete, "{input}");
     }
     for input in [
         "24:00",
+        "08:00 to 24",
         "03:60",
         "12:00 + 1kg",
         "11:30 + 9999999999999999999999d",
