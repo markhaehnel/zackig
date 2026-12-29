@@ -184,6 +184,14 @@ fn child() {
                                 assert!(field.value().as_ref()==panel.read(cx).query(),"session and editor diverged");
                             }
                             let key=desktop.key() && native::front_pid()==std::process::id();
+                            // A foreground transition can precede the last key-up
+                            // in the global shortcut batch. Never post an edit into
+                            // an input queue still translating the shortcut.
+                            #[cfg(windows)]
+                            if key && !native::chord_released() {
+                                println!("status {} releasing", desktop.visible());
+                                return;
+                            }
                             println!("status {} {} {}", desktop.visible(), key, match panel.read(cx).query().as_str() {
                             "確" => "committed", "zackigactionprobe" => "target",
                             "" => "empty", "v" => "first", "vi" => "continued", "i" => "replaced",
@@ -845,9 +853,24 @@ pub mod native {
             w
         }
     }
+    const CHORD: [VIRTUAL_KEY; 4] = [VK_CONTROL, VK_MENU, VK_SHIFT, VK_J];
+
+    pub fn chord_released() -> bool {
+        // On the foreground GUI thread, GetKeyState reflects the state used
+        // by TranslateMessage. GetAsyncKeyState alone can report release
+        // before that thread has consumed the modifier-up messages.
+        // SAFETY: query only the keyboard state and the caller's message queue.
+        unsafe {
+            CHORD
+                .into_iter()
+                .all(|vk| GetAsyncKeyState(i32::from(vk)) >= 0 && GetKeyState(i32::from(vk)) >= 0)
+                && GetQueueStatus(QS_KEY) >> 16 == 0
+        }
+    }
+
     pub fn toggle(pid: u32) {
         foreground(pid);
-        let keys = [VK_CONTROL, VK_MENU, VK_SHIFT, VK_J];
+        let keys = CHORD;
         let mut events = Vec::new();
         for key in keys.into_iter().chain(keys.into_iter().rev()) {
             events.push(INPUT {
