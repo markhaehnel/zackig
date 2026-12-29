@@ -14,3 +14,5 @@ pub use search::*;
 
 mod action;
 pub use action::*;
+mod learning;
+pub use learning::*;

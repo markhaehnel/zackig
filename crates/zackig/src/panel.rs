@@ -19,6 +19,13 @@ use zackig_core::{
     Session, action, direct_index,
 };
 
+fn unix_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
 fn modifiers(m: &gpui_kit::Modifiers) -> Option<Modifiers> {
     let (primary, other) = if cfg!(windows) {
         (m.control, m.platform)
@@ -142,14 +149,10 @@ impl Panel {
         self.pending = None;
         self.action_error = None;
         let old = self.rows.len();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
         self.rows = self
             .index
             .search
-            .rank(self.session.query(), now)
+            .rank(self.session.query(), unix_seconds())
             .into_iter()
             .filter_map(|id| self.index.search.get(&id).cloned().map(Row::App))
             .collect();
@@ -239,11 +242,14 @@ impl Panel {
                     return;
                 }
                 panel.pending = None;
-                match result {
-                    Ok(receipt) if panel.index.search.get(&receipt.id).is_some() => {
+                match panel
+                    .index
+                    .search
+                    .record(panel.session.query(), result, unix_seconds())
+                {
+                    Ok(()) => {
                         panel.dispatch(zackig_core::Event::Launched(activation), window, cx);
                     }
-                    Ok(_) => panel.action_error = Some(ActionError::Unavailable),
                     Err(error) => panel.action_error = Some(error),
                 }
                 cx.notify();

@@ -1,9 +1,13 @@
-use crate::{AppEntry, AppId, Catalog, Config, catalog::Indexed, normalize_key};
+use crate::{
+    ActionError, AppEntry, AppId, Catalog, Config, Learning, Receipt, catalog::Indexed,
+    normalize_key,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 pub struct Search {
     catalog: Catalog,
+    learning: Learning,
     aliases: BTreeMap<String, String>,
     excluded: BTreeSet<String>,
 }
@@ -43,7 +47,20 @@ impl Search {
             .map(|app| &app.entry)
     }
 
-    pub fn rank(&self, query: &str, _now: i64) -> Vec<AppId> {
+    /// Recheck eligibility when the dispatch worker returns.
+    pub fn record(
+        &mut self,
+        query: &str,
+        result: Result<Receipt, ActionError>,
+        now: i64,
+    ) -> Result<(), ActionError> {
+        let receipt = result?;
+        self.get(&receipt.id).ok_or(ActionError::Unavailable)?;
+        self.learning.record(query, &receipt, now);
+        Ok(())
+    }
+
+    pub fn rank(&self, query: &str, now: i64) -> Vec<AppId> {
         // Bound normalization and fuzzy matching even on large pastes.
         if query.len() > 4096 {
             return vec![];
@@ -53,6 +70,7 @@ impl Search {
             return vec![];
         }
         let alias = self.aliases.get(&query);
+        let favorite = self.learning.favorite_key(&query);
         let eligible = self.catalog.0.values().filter(|app| self.eligible(app));
         let mut matches: Vec<_> = eligible
             .clone()
@@ -73,12 +91,21 @@ impl Search {
                 matches.push((Quality::Typo, &app.key, &app.entry.id));
             }
         }
-        matches.sort_unstable();
+        // Keep aliases and exact-query preferences in separate tiers.
+        // Two doublings of recent usage can bridge one ordinary quality step.
+        matches.sort_by_cached_key(|&(quality, name, id)| {
+            let (tier, score) = match quality {
+                Quality::Alias => (0, 0.0),
+                _ if favorite == Some(id) => (1, 0.0),
+                _ => (2, 2.0 * quality as u8 as f64 - self.learning.score(id, now)),
+            };
+            (tier, (score * 1_000_000.0).round() as i64, name, id)
+        });
         matches.into_iter().map(|(_, _, id)| id.clone()).collect()
     }
 }
 
-#[derive(Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy)]
 enum Quality {
     Alias,
     Exact,
@@ -220,5 +247,67 @@ mod tests {
         assert_eq!(short.rank("safri", 0), [id("browser")]);
         assert_eq!(short.rank("vimm", 0), [id("vim")]);
         assert!(short.rank("safxxi", 0).is_empty());
+    }
+
+    #[test]
+    fn independent_latches_override_frecency_below_aliases_and_exclusions() {
+        use crate::{ActionError, AppAction, AppRequest, Receipt};
+        let mut config = Config::default();
+        let mut apps = search(
+            &[
+                ("a", "Vim"),
+                ("b", "Visual Studio"),
+                ("c", "Visual Studio Code"),
+            ],
+            &config,
+        );
+        let open = |key| Receipt {
+            id: id(key),
+            action: AppAction::Open,
+        };
+        let failed = AppRequest::new(&apps, &id("b"), AppAction::Open)
+            .unwrap()
+            .dispatch(|_, _| Err(ActionError::Failed));
+        assert_eq!(apps.record("v", failed, 0), Err(ActionError::Failed));
+        assert_eq!(apps.rank("v", 0)[0], id("a"));
+        apps.record("v", Ok(open("b")), 0).unwrap();
+        assert_eq!(apps.rank("V", 0)[0], id("b"));
+        for _ in 0..3 {
+            apps.record("vsc", Ok(open("c")), 0).unwrap();
+        }
+        assert_eq!(apps.rank("v", 0), [id("b"), id("c"), id("a")]);
+        assert_eq!(apps.rank("vi", 0)[0], id("c"));
+        apps.record("vim", Ok(open("a")), 28 * 86400).unwrap();
+        assert_eq!(apps.rank("vi", 28 * 86400)[0], id("a"));
+        config.aliases.insert("v".into(), "Vim".into());
+        apps.configure(&config);
+        assert_eq!(apps.rank("v", 0), [id("a"), id("b"), id("c")]);
+        config.exclude.push("b".into());
+        config.aliases.clear();
+        apps.configure(&config);
+        assert_eq!(apps.rank("v", 0), [id("c"), id("a")]);
+        assert_eq!(
+            apps.record("v", Ok(open("b")), 0),
+            Err(ActionError::Unavailable)
+        );
+        apps.replace_catalog(Catalog::default());
+        apps.configure(&Config::default());
+        assert!(apps.rank("v", 0).is_empty());
+    }
+
+    #[test]
+    fn favorite_keeps_other_typo_choices_available() {
+        use crate::{AppAction, Receipt};
+        let mut apps = search(&[("a", "Safara"), ("b", "Safari")], &Config::default());
+        apps.record(
+            "safaro",
+            Ok(Receipt {
+                id: id("b"),
+                action: AppAction::Open,
+            }),
+            0,
+        )
+        .unwrap();
+        assert_eq!(apps.rank("safaro", 0), [id("b"), id("a")]);
     }
 }
