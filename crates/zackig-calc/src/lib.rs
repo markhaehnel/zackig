@@ -1,3 +1,5 @@
+mod currency;
+pub use currency::{Code, Money, RateTable};
 mod format;
 pub use format::{FormatOptions, Formats, format_value};
 mod eval;
@@ -27,6 +29,8 @@ pub struct BoundOperand {
 
 #[derive(Debug, Clone)]
 pub struct EvalContext {
+    pub currency_enabled: bool,
+    pub rates: Option<Arc<RateTable>>,
     pub ans: Option<Value>,
     pub prefix: Option<BoundOperand>,
     pub precision: u8,
@@ -38,6 +42,8 @@ pub struct EvalContext {
 impl Default for EvalContext {
     fn default() -> Self {
         Self {
+            currency_enabled: false,
+            rates: None,
             ans: None,
             prefix: None,
             precision: 10,
@@ -72,6 +78,7 @@ pub enum Outcome {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Scalar(Number),
+    Money(Money),
     Quantity(Quantity),
     Clock(Clock),
     Date(jiff::civil::Date),
@@ -81,6 +88,7 @@ pub enum Value {
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum CalcError {
+    RateUnavailable,
     Syntax,
     Grouping,
     DivisionByZero,

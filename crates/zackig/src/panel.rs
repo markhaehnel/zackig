@@ -72,6 +72,7 @@ pub struct Panel {
     theme: Option<ThemeMode>,
     pub(crate) router: Router,
     worker: Worker,
+    pub(crate) rates: crate::rates::Rates,
     locales: (String, String),
     options: Arc<FormatOptions>,
     formats: Option<Formats>,
@@ -130,6 +131,7 @@ impl Panel {
             display: Display::Primary,
             theme: None,
             router: Router::new(Activation(0)),
+            rates: Default::default(),
             worker: Worker::start(cx, |input, context| async move {
                 zackig_calc::evaluate(&input, &context)
             }),
@@ -172,7 +174,8 @@ impl Panel {
             self.options = Arc::new(FormatOptions::new(&locales.0, &locales.1, config.precision));
             self.locales = locales;
         }
-        self.refresh_catalog(reevaluate);
+        let rates_changed = self.configure_rates(config.currency_enabled, cx);
+        self.refresh_catalog(reevaluate || rates_changed);
         cx.notify();
         self.theme = theme;
         match theme {
@@ -196,7 +199,8 @@ impl Panel {
             self.pending = None;
             self.formats = None;
             let id = self.router.begin_session(&mut self.session);
-            self.worker.submit(id, &self.session, self.options.clone());
+            self.worker
+                .submit(id, &self.session, self.options.clone(), &self.rates);
         }
         self.router.refresh_apps(&self.index.search, unix_seconds());
         if let Some(id) = previous {
@@ -251,7 +255,8 @@ impl Panel {
         }
         self.formats = None;
         let id = self.router.begin_session(&mut self.session);
-        self.worker.submit(id, &self.session, self.options.clone());
+        self.worker
+            .submit(id, &self.session, self.options.clone(), &self.rates);
         self.router.refresh_apps(&self.index.search, unix_seconds());
         self.selected = Some(0);
         self.selection = Selection::Automatic;
@@ -423,6 +428,8 @@ impl Panel {
         let Some(query) = self.router.launch_query(id) else {
             return;
         };
+        let currency_enabled = self.rates.enabled;
+        let rates = self.rates.table.clone();
         let precision = self.options.precision;
         let ans = self.session.ans().cloned();
         let prefix = self.session.prefix().cloned();
@@ -457,6 +464,8 @@ impl Panel {
                     });
                     let app_query = result.as_ref().ok().and_then(|_| {
                         query.app_query(&zackig_calc::EvalContext {
+                            currency_enabled,
+                            rates,
                             ans,
                             prefix,
                             precision,
@@ -667,6 +676,59 @@ mod tests {
     use gpui_kit::base::Root;
     use std::time::Duration;
     use zackig_core::Event;
+
+    #[gpui::test]
+    fn offline_rates_reload_in_editor(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let temp = tempfile::tempdir().unwrap();
+        let cache = crate::AppCache::new(temp.path().to_owned());
+        let rows: Vec<(&str, &str, &str)> =
+            serde_json::from_str(include_str!("../tests/fixtures/rates.json")).unwrap();
+        cache
+            .rates()
+            .save(&zackig_calc::RateTable::new("EUR", &rows).unwrap(), 123)
+            .unwrap();
+        let mut panel = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                let mut panel = Panel::new(window, cx);
+                panel.index.cache = Some(cache);
+                panel.session.apply(Event::Open(None), Duration::ZERO);
+                panel
+            });
+            panel = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let panel = panel.unwrap();
+        cx.simulate_input("100 USD in GBP");
+        cx.run_until_parked();
+        let mut config = Config {
+            currency_enabled: true,
+            output_locale: "en-US".into(),
+            ..Default::default()
+        };
+        cx.update(|window, cx| {
+            panel.update(cx, |panel, cx| {
+                assert!(panel.formats.is_none());
+                panel.configure_panel(&config, None, window, cx);
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            panel.update(cx, |panel, cx| {
+                let formats = panel.formats.as_ref().unwrap();
+                assert_eq!(formats.display, "64 GBP");
+                assert!(formats.rate_hint.as_ref().unwrap().contains("2026-03-10"));
+                let id = panel.router.current().unwrap();
+                config.currency_enabled = false;
+                panel.configure_panel(&config, None, window, cx);
+                assert!(panel.formats.is_none());
+                assert!(panel.router.row(id, 0).is_none());
+            })
+        });
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| assert!(panel.formats.is_none()));
+    }
 
     #[gpui::test]
     fn rounded_prefix_editor(cx: &mut TestAppContext) {

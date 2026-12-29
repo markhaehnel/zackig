@@ -24,6 +24,10 @@ impl AppCache {
         Self(path)
     }
 
+    pub(crate) fn rates(&self) -> crate::RateCache {
+        crate::RateCache::new(&self.0)
+    }
+
     // An additional discovery root may contain the cache directory.
     // Avoid a watcher loop and unnecessary writes on periodic rescans.
     fn save_changed(path: PathBuf, bytes: Vec<u8>) {

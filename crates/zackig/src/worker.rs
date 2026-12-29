@@ -10,6 +10,8 @@ use zackig_core::{QueryId, Session};
 struct Job {
     id: QueryId,
     input: String,
+    currency_enabled: bool,
+    rates: Option<Arc<zackig_calc::RateTable>>,
     ans: Option<Value>,
     prefix: Option<BoundOperand>,
     options: Arc<FormatOptions>,
@@ -39,15 +41,24 @@ impl Worker {
                     .spawn(async move {
                         // Resolving the current local zone may read system files.
                         let context = EvalContext {
+                            currency_enabled: job.currency_enabled,
+                            rates: job.rates,
                             ans: job.ans,
                             prefix: job.prefix,
                             precision: job.options.precision,
                             cancelled: job.cancelled,
                             ..Default::default()
                         };
+                        let now = context.now.timestamp();
                         let outcome = evaluate(job.input, context).await;
                         let formats = match &outcome {
-                            Outcome::Value(value) => Some(format_value(value, &job.options)),
+                            Outcome::Value(value) => {
+                                let mut formats = format_value(value, &job.options);
+                                if let Value::Money(money) = value {
+                                    formats.rate_hint = money.rate_hint(now);
+                                }
+                                Some(formats)
+                            }
                             _ => None,
                         };
                         (outcome, formats)
@@ -68,7 +79,13 @@ impl Worker {
         }
     }
 
-    pub fn submit(&mut self, id: QueryId, session: &Session, options: Arc<FormatOptions>) {
+    pub fn submit(
+        &mut self,
+        id: QueryId,
+        session: &Session,
+        options: Arc<FormatOptions>,
+        rates: &crate::rates::Rates,
+    ) {
         self.cancel();
         let input = session.query();
         if input.is_empty() {
@@ -79,6 +96,8 @@ impl Worker {
         let _ = self.sender.force_send(Job {
             id,
             input: input.into(),
+            currency_enabled: rates.enabled,
+            rates: rates.table.clone(),
             ans: session.ans().cloned(),
             prefix: session.prefix().cloned(),
             options,

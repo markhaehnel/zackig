@@ -28,7 +28,7 @@ fn unavailable<T>(_: T) -> StoreError {
 // redb can trust clean allocator metadata while individual data pages are
 // damaged. Its integrity check can repair a file, so only run it on a copy.
 // Complete both checksum and semantic validation before opening a writer.
-fn validate(path: &Path) -> Result<()> {
+pub(crate) fn checked_copy(path: &Path) -> Result<Database> {
     let mut source = fs::File::open(path).map_err(unavailable)?;
     source.try_lock_shared().map_err(unavailable)?;
     // redb 3.1.3's Windows file backend may loop on a short read at EOF.
@@ -55,8 +55,7 @@ fn validate(path: &Path) -> Result<()> {
     if !scratch.check_integrity().map_err(unavailable)? {
         return Err(StoreError);
     }
-    read(&scratch)?;
-    Ok(())
+    Ok(scratch)
 }
 
 fn read(db: &Database) -> Result<Learning> {
@@ -146,7 +145,7 @@ impl Store {
             // Malformed redb values can panic during decoding. Treat these
             // exactly like an I/O failure and keep the launcher available.
             catch_unwind(|| {
-                validate(&path)?;
+                read(&checked_copy(&path)?)?;
                 Database::builder()
                     .set_repair_callback(|session| session.abort())
                     .open(path)

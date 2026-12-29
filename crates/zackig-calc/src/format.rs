@@ -39,6 +39,7 @@ impl FormatOptions {
 
 pub struct Formats {
     pub display: String,
+    pub rate_hint: Option<String>,
     pub plain: String,
     pub formatted: String,
     pub approximate: bool,
@@ -78,6 +79,7 @@ fn numeric(n: &Number, unit: &str, options: &FormatOptions) -> Formats {
         display: with_unit(&options.display),
         plain: options.plain.format(&decimal).to_string(),
         formatted: with_unit(&options.formatted),
+        rate_hint: None,
         approximate,
     }
 }
@@ -85,6 +87,7 @@ fn numeric(n: &Number, unit: &str, options: &FormatOptions) -> Formats {
 pub fn format_value(value: &Value, options: &FormatOptions) -> Formats {
     let text = match value {
         Value::Scalar(n) => return numeric(n, "", options),
+        Value::Money(m) => return numeric(&m.amount, m.code.as_str(), options),
         Value::Quantity(q) => {
             let mut result = numeric(&q.magnitude, &q.unit.symbol(), options);
             if let Some(hours) = q.plain_hours().expect("checked during evaluation") {
@@ -114,6 +117,7 @@ pub fn format_value(value: &Value, options: &FormatOptions) -> Formats {
                 display: text.clone(),
                 formatted: text,
                 plain: numeric(&hours, "", options).plain,
+                rate_hint: None,
                 approximate: false,
             };
         }
@@ -122,6 +126,7 @@ pub fn format_value(value: &Value, options: &FormatOptions) -> Formats {
         display: text.clone(),
         plain: text.clone(),
         formatted: text,
+        rate_hint: None,
         approximate: false,
     }
 }

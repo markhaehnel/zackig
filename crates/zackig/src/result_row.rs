@@ -28,6 +28,7 @@ pub(crate) fn render(
         Row::Error(error) => (
             "!",
             match error {
+                CalcError::RateUnavailable => "Exchange rate unavailable",
                 CalcError::Syntax => "Invalid expression",
                 CalcError::Grouping => "Invalid digit grouping",
                 CalcError::DivisionByZero => "Cannot divide by zero",
@@ -58,6 +59,11 @@ pub(crate) fn render(
                 .into_any_element(),
         })
         .child(div().flex_1().truncate().child(text))
+        .when(matches!(row, Row::Calculation(_)), |view| {
+            view.when_some(formats.and_then(|f| f.rate_hint.clone()), |view, hint| {
+                view.child(div().text_sm().child(hint))
+            })
+        })
         .when(selected, |view| {
             view.bg(cx.theme().primary)
                 .text_color(cx.theme().primary_foreground)

@@ -1,5 +1,5 @@
 use crate::{
-    CalcError, EvalContext, Outcome, Unit, Value,
+    CalcError, Code, EvalContext, Outcome, Unit, Value,
     lexer::{
         Token::{self, *},
         literal,
@@ -38,6 +38,7 @@ impl Reference {
             Self::Ans => ctx.ans.as_ref(),
             Self::Prefix => ctx.prefix.as_ref().map(|p| &p.value),
         }
+        .filter(|value| ctx.currency_enabled || !matches!(value, Value::Money(_)))
         .ok_or(Outcome::Incomplete)
     }
 }
@@ -45,6 +46,8 @@ impl Reference {
 pub(crate) enum Instruction {
     Recall(Reference),
     Push(RBig),
+    Denominate(Code),
+    Exchange(Code),
     Attach(Unit),
     Convert(Unit),
     Negate,
@@ -57,6 +60,7 @@ struct Parser<'a> {
     tokens: std::vec::IntoIter<Token<'a>>,
     program: Vec<Instruction>,
     ambiguous: Vec<usize>,
+    currency_enabled: bool,
 }
 
 pub(crate) fn parse(
@@ -68,6 +72,7 @@ pub(crate) fn parse(
     }
     let mut parser = Parser {
         ambiguous: Vec::new(),
+        currency_enabled: ctx.currency_enabled,
         tokens: tokens.into_iter(),
         program: Vec::new(),
     };
@@ -82,10 +87,12 @@ pub(crate) fn parse(
     // must not make the launch worker learn the expression as an app.
     match parsed {
         Err(Outcome::NoMatch)
-            if parser
-                .program
-                .iter()
-                .any(|i| matches!(i, Instruction::Attach(_) | Instruction::Recall(_))) =>
+            if parser.program.iter().any(|i| {
+                matches!(
+                    i,
+                    Instruction::Attach(_) | Instruction::Denominate(_) | Instruction::Recall(_)
+                )
+            }) =>
         {
             Err(Outcome::Incomplete)
         }
@@ -143,6 +150,9 @@ impl Parser<'_> {
                     } else {
                         measure
                     });
+                }
+                Instruction::Denominate(_) | Instruction::Exchange(_) => {
+                    *stack.last_mut().ok_or(CalcError::Syntax)? = Measure::Other;
                 }
                 Instruction::Recall(reference) => stack.push(match reference.resolve(ctx)? {
                     Value::Scalar(_) => Measure::Scalar,
@@ -250,7 +260,19 @@ impl Parser<'_> {
         Ok(unit)
     }
 
+    fn code(&self, tokens: &[Token<'_>]) -> Option<Code> {
+        match tokens.first() {
+            Some(Word(name)) if self.currency_enabled => Code::parse(name),
+            _ => None,
+        }
+    }
+
     fn measure(&mut self) -> Result<(), Outcome> {
+        if let Some(code) = self.code(self.tokens.as_slice()) {
+            self.tokens.next();
+            self.program.push(Instruction::Denominate(code));
+            return Ok(());
+        }
         let Some(unit) = self.unit(false)? else {
             return Ok(());
         };
@@ -285,7 +307,7 @@ impl Parser<'_> {
                 // A simple fraction followed by a unit is one measurement.
                 if matches!(min, 0 | 2 | 5)
                     && let [Symbol('/'), Literal(den), rest @ ..] = self.tokens.as_slice()
-                    && Self::recognize_unit(rest, false)?.0.is_some()
+                    && (self.code(rest).is_some() || Self::recognize_unit(rest, false)?.0.is_some())
                 {
                     self.program.push(Instruction::Push(literal(den)?));
                     self.program.push(Instruction::Apply(Binary::Div));
@@ -341,6 +363,11 @@ impl Parser<'_> {
             let (op, left, right) = match self.tokens.as_slice().first() {
                 Some(Word("in" | "to")) if min == 0 => {
                     self.tokens.next();
+                    if let Some(code) = self.code(self.tokens.as_slice()) {
+                        self.tokens.next();
+                        self.program.push(Instruction::Exchange(code));
+                        continue;
+                    }
                     let target = self.unit(true)?.ok_or(Outcome::Incomplete)?;
                     self.program.push(Instruction::Convert(target));
                     continue;

@@ -11,4 +11,6 @@ pub use config_file::{ConfigFile, Reloads, Runtime, SettingsBackend};
 mod store;
 pub use store::{Store, StoreError};
 
+mod rates;
 mod worker;
+pub use rates::RateCache;
