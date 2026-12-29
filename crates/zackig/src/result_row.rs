@@ -19,13 +19,22 @@ pub(crate) fn render(
         Row::App(app) => ("", app.name.clone()),
         Row::Calculation(Value::Scalar(Number::Exact(n))) => ("=", n.to_string()),
         Row::Calculation(Value::Scalar(Number::Approx(n))) => ("≈", n.to_string()),
+        Row::Calculation(Value::Quantity(q)) => {
+            let unit = q.unit.symbol();
+            match &q.magnitude {
+                Number::Exact(n) => ("=", format!("{n} {unit}")),
+                Number::Approx(n) => ("≈", format!("{n} {unit}")),
+            }
+        }
         Row::Error(error) => (
             "!",
             match error {
                 CalcError::Syntax => "Invalid expression",
                 CalcError::Grouping => "Invalid digit grouping",
                 CalcError::DivisionByZero => "Cannot divide by zero",
-                CalcError::Domain => "Outside the function's domain",
+                CalcError::Domain => "Outside the valid range",
+                CalcError::Dimensions => "Incompatible units",
+                CalcError::AmbiguousUnit => "Specify metres or minutes",
                 CalcError::Limit => "Calculation limit exceeded",
             }
             .into(),

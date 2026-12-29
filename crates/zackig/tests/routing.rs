@@ -140,3 +140,26 @@ fn late_answer_launch_before_classification_learns_only_app_queries() {
     assert_eq!(index.search.learning().favorite("Vim"), Some(&receipt.id));
     assert_eq!(index.search.learning().statistics().next().unwrap().1, 1);
 }
+
+#[test]
+fn measurements_never_train_app_queries() {
+    let mut router = Router::new(Activation(1));
+    for input in [
+        "1GiB in MB",
+        "1kg + 1m",
+        "1h 30m",
+        "3ft in",
+        "2°C in °",
+        "2kg i",
+        "3ft to m/s +",
+    ] {
+        let id = router.begin(input);
+        let pending = router.launch_query(id).unwrap();
+        assert!(
+            pending.app_query(&EvalContext::default()).is_none(),
+            "{input}"
+        );
+        assert!(router.accept(id, calc(input)));
+        assert!(!router.can_learn(id), "{input}");
+    }
+}

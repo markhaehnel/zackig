@@ -2,6 +2,8 @@ mod eval;
 mod lexer;
 mod number;
 mod parser;
+mod units;
+pub use units::{Quantity, Unit};
 
 pub use number::Number;
 use std::sync::{
@@ -48,6 +50,7 @@ pub enum Outcome {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Scalar(Number),
+    Quantity(Quantity),
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -56,6 +59,8 @@ pub enum CalcError {
     Grouping,
     DivisionByZero,
     Domain,
+    Dimensions,
+    AmbiguousUnit,
     Limit,
 }
 

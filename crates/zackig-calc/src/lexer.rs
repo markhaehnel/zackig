@@ -17,7 +17,16 @@ pub(crate) fn lex(mut input: &str) -> Result<Vec<Token<'_>>, Outcome> {
                 .bytes()
                 .take_while(|b| b.is_ascii_digit() || matches!(b, b'.' | b','))
                 .count(),
-            'a'..='z' | 'A'..='Z' => input.bytes().take_while(u8::is_ascii_alphanumeric).count(),
+            'a'..='z' | 'A'..='Z' => {
+                if input
+                    .get(..5)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("log10"))
+                {
+                    5
+                } else {
+                    input.bytes().take_while(u8::is_ascii_alphabetic).count()
+                }
+            }
             _ => c.len_utf8(),
         };
         let (part, rest) = input.split_at(len);
@@ -25,7 +34,7 @@ pub(crate) fn lex(mut input: &str) -> Result<Vec<Token<'_>>, Outcome> {
         tokens.push(match c {
             '0'..='9' | '.' | ',' => Token::Literal(part),
             'a'..='z' | 'A'..='Z' => Token::Word(part),
-            '+' | '-' | '/' | '*' | '^' | '%' | '(' | ')' => Token::Symbol(c),
+            '+' | '-' | '/' | '*' | '^' | '%' | '(' | ')' | '°' | '²' | '³' => Token::Symbol(c),
             _ if c.is_whitespace() => continue,
             _ => return Err(Outcome::NoMatch),
         });

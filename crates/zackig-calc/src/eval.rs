@@ -1,28 +1,54 @@
 use crate::{
-    CalcError, EvalContext, Number, Outcome, Value,
+    CalcError, EvalContext, Number, Outcome, Quantity, Value,
     parser::{Binary, Instruction},
 };
 
+impl Value {
+    fn scalar(self) -> Result<Number, CalcError> {
+        match self {
+            Value::Scalar(n) => Ok(n),
+            _ => Err(CalcError::Dimensions),
+        }
+    }
+
+    fn binary(self, op: Binary, rhs: Value, precision: usize) -> Result<Value, CalcError> {
+        match (self, rhs) {
+            (Self::Scalar(a), Self::Scalar(b)) => a.binary(op, b, precision).map(Self::Scalar),
+            (Self::Quantity(a), Self::Quantity(b)) => a.binary(op, b, precision),
+            (Self::Quantity(q), Self::Scalar(n)) => q.scale(op, n, precision),
+            (Self::Scalar(n), Self::Quantity(q)) => match op {
+                Binary::Mul => q.scale(op, n, precision),
+                Binary::Div => q.reciprocal(n, precision),
+                _ => Err(CalcError::Dimensions),
+            },
+        }
+    }
+}
+
 struct Operand {
-    value: Number,
+    value: Value,
     percent: bool,
 }
 
 impl Operand {
-    fn new(value: Number) -> Self {
+    fn new(value: Value) -> Self {
         Self {
             value,
             percent: false,
         }
     }
-    fn apply(self, op: Binary, rhs: Self, precision: usize) -> Result<Number, CalcError> {
+    fn apply(self, op: Binary, rhs: Self, precision: usize) -> Result<Value, CalcError> {
         match op {
             Binary::Of | Binary::Off => {
                 if !self.percent {
                     return Err(CalcError::Syntax);
                 }
                 let factor = if op == Binary::Off {
-                    Number::Exact(1.into()).binary(Binary::Sub, self.value, precision)?
+                    Value::Scalar(Number::Exact(1.into())).binary(
+                        Binary::Sub,
+                        self.value,
+                        precision,
+                    )?
                 } else {
                     self.value
                 };
@@ -46,26 +72,41 @@ pub(crate) fn run(program: Vec<Instruction>, ctx: &EvalContext) -> Result<Value,
     for instruction in program {
         ctx.check()?;
         let operand = match instruction {
-            Instruction::Push(x) => Operand::new(Number::Exact(x)),
+            Instruction::Push(x) => Operand::new(Value::Scalar(Number::Exact(x))),
+            Instruction::Attach(unit) => {
+                let x = stack.pop().ok_or(CalcError::Syntax)?.value.scalar()?;
+                Operand::new(Value::Quantity(Quantity::new(x, unit, precision)?))
+            }
+            Instruction::Convert(unit) => {
+                let Value::Quantity(q) = stack.pop().ok_or(CalcError::Syntax)?.value else {
+                    return Err(CalcError::Dimensions.into());
+                };
+                Operand::new(Value::Quantity(q.convert(unit)?))
+            }
             Instruction::Negate => {
-                let x = stack.pop().ok_or(CalcError::Syntax)?;
-                Operand {
-                    value: x.value.negate(),
-                    percent: x.percent,
-                }
+                let mut x = stack.pop().ok_or(CalcError::Syntax)?;
+                x.value = match x.value {
+                    Value::Scalar(n) => Value::Scalar(n.negate()),
+                    Value::Quantity(q) => {
+                        Value::Quantity(Quantity::new(q.magnitude.negate(), q.unit, precision)?)
+                    }
+                };
+                x
             }
             Instruction::Percent => {
                 let x = stack.pop().ok_or(CalcError::Syntax)?;
                 Operand {
-                    value: x
-                        .value
-                        .binary(Binary::Div, Number::Exact(100.into()), precision)?,
+                    value: Value::Scalar(x.value.scalar()?.binary(
+                        Binary::Div,
+                        Number::Exact(100.into()),
+                        precision,
+                    )?),
                     percent: true,
                 }
             }
             Instruction::Call(f) => {
                 let x = stack.pop().ok_or(CalcError::Syntax)?;
-                Operand::new(x.value.function(f, precision)?)
+                Operand::new(Value::Scalar(x.value.scalar()?.function(f, precision)?))
             }
             Instruction::Apply(op) => {
                 let rhs = stack.pop().ok_or(CalcError::Syntax)?;
@@ -76,6 +117,11 @@ pub(crate) fn run(program: Vec<Instruction>, ctx: &EvalContext) -> Result<Value,
         stack.push(operand)
     }
     ctx.check()?;
-    let value = stack.pop().ok_or(CalcError::Syntax)?.value.rendered()?;
-    Ok(Value::Scalar(value))
+    Ok(match stack.pop().ok_or(CalcError::Syntax)?.value {
+        Value::Scalar(n) => Value::Scalar(n.rendered()?),
+        Value::Quantity(q) => Value::Quantity(Quantity {
+            magnitude: q.magnitude.rendered()?,
+            ..q
+        }),
+    })
 }
