@@ -26,6 +26,25 @@ pub(crate) fn render(
                 Number::Approx(n) => ("≈", format!("{n} {unit}")),
             }
         }
+        Row::Calculation(Value::Clock(clock)) => ("=", clock.to_string()),
+        Row::Calculation(Value::Date(date)) => ("=", date.to_string()),
+        Row::Calculation(Value::Zoned(zoned)) => (
+            "=",
+            format!(
+                "{} {} {} {}",
+                zackig_calc::Clock {
+                    time: zoned.time(),
+                    day_offset: 0
+                },
+                zoned.date(),
+                zoned.time_zone().iana_name().unwrap_or(""),
+                zoned.offset()
+            ),
+        ),
+        Row::Calculation(Value::Duration(duration)) => {
+            let sign = if duration.is_negative() { "−" } else { "" };
+            ("=", format!("{sign}{:#}", duration.abs()))
+        }
         Row::Error(error) => (
             "!",
             match error {
@@ -35,6 +54,9 @@ pub(crate) fn render(
                 CalcError::Domain => "Outside the valid range",
                 CalcError::Dimensions => "Incompatible units",
                 CalcError::AmbiguousUnit => "Specify metres or minutes",
+                CalcError::AmbiguousTime => "Local time occurs twice",
+                CalcError::NonexistentTime => "Local time does not exist",
+                CalcError::UnknownCity => "Unknown city or time zone",
                 CalcError::Limit => "Calculation limit exceeded",
             }
             .into(),

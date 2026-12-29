@@ -307,10 +307,7 @@ impl Panel {
         let Some(query) = self.router.launch_query(id) else {
             return;
         };
-        let context = zackig_calc::EvalContext {
-            precision: self.precision,
-            ..Default::default()
-        };
+        let precision = self.precision;
         let (Ok(request), Some(life)) = (request, self.lifecycle.as_ref()) else {
             self.action_error = Some(ActionError::Unavailable);
             cx.notify();
@@ -340,7 +337,12 @@ impl Panel {
                             })
                         })
                     });
-                    let app_query = result.as_ref().ok().and_then(|_| query.app_query(&context));
+                    let app_query = result.as_ref().ok().and_then(|_| {
+                        query.app_query(&zackig_calc::EvalContext {
+                            precision,
+                            ..Default::default()
+                        })
+                    });
                     (result, app_query)
                 })
                 .await;

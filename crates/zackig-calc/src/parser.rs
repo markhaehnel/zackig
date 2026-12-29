@@ -340,3 +340,18 @@ impl Parser<'_> {
         Ok(())
     }
 }
+
+// Route before lexing so IANA paths and partial clocks stay calculator
+// input even when they contain characters outside the numeric grammar.
+pub(crate) fn starts_time(input: &str) -> bool {
+    input.strip_prefix("today").is_some_and(|tail| {
+        tail.is_empty() || tail.starts_with(['+', '-']) || tail.starts_with(char::is_whitespace)
+    }) || starts_clock(input)
+}
+
+pub(crate) fn starts_clock(input: &str) -> bool {
+    input.starts_with(|c: char| c.is_ascii_digit())
+        && input
+            .trim_start_matches(|c: char| c.is_ascii_digit())
+            .starts_with(':')
+}

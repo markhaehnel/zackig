@@ -8931,6 +8931,7 @@ dependencies = [
  "dashu-float",
  "dashu-int",
  "dashu-ratio",
+ "jiff 0.2.46",
 ]
 
 [[package]]

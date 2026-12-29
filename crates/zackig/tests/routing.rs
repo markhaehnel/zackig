@@ -165,3 +165,24 @@ fn measurements_never_train_app_queries() {
         assert!(!router.can_learn(id), "{input}");
     }
 }
+
+#[test]
+fn time_expressions_never_train_app_queries() {
+    let mut router = Router::new(Activation(1));
+    for input in [
+        "08:0",
+        "08:00 + 30m",
+        "today + 1 da",
+        "14:00 Berlin in America/New_York",
+        "02:00 Atlantis",
+    ] {
+        let id = router.begin(input);
+        let pending = router.launch_query(id).unwrap();
+        assert!(
+            pending.app_query(&EvalContext::default()).is_none(),
+            "{input}"
+        );
+        assert!(router.accept(id, calc(input)));
+        assert!(!router.can_learn(id), "{input}");
+    }
+}

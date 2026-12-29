@@ -10,7 +10,8 @@ use zackig_core::QueryId;
 struct Job {
     id: QueryId,
     input: String,
-    context: EvalContext,
+    precision: u8,
+    cancelled: Arc<AtomicBool>,
 }
 
 /// One running evaluation and at most one waiting replacement.
@@ -22,17 +23,26 @@ pub(crate) struct Worker {
 impl Worker {
     pub fn start<F: Future<Output = Outcome> + Send + 'static>(
         cx: &mut Context<Panel>,
-        evaluate: impl Fn(String, EvalContext) -> F + 'static,
+        evaluate: impl Fn(String, EvalContext) -> F + Clone + Send + 'static,
     ) -> Self {
         let (sender, receiver) = async_channel::bounded::<Job>(1);
         cx.spawn(async move |panel, cx| {
             while let Ok(job) = receiver.recv().await {
-                if job.context.cancelled.load(Ordering::Relaxed) {
+                if job.cancelled.load(Ordering::Relaxed) {
                     continue;
                 }
+                let evaluate = evaluate.clone();
                 let outcome = cx
                     .background_executor()
-                    .spawn(evaluate(job.input, job.context))
+                    .spawn(async move {
+                        // Resolving the current local zone may read system files.
+                        let context = EvalContext {
+                            precision: job.precision,
+                            cancelled: job.cancelled,
+                            ..Default::default()
+                        };
+                        evaluate(job.input, context).await
+                    })
                     .await;
                 if panel
                     .update(cx, |panel, cx| panel.publish(job.id, outcome, cx))
@@ -54,15 +64,13 @@ impl Worker {
         if input.is_empty() {
             return;
         }
-        let context = EvalContext {
-            precision,
-            ..Default::default()
-        };
-        self.cancellation = Some(context.cancelled.clone());
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.cancellation = Some(cancelled.clone());
         let _ = self.sender.force_send(Job {
             id,
             input: input.into(),
-            context,
+            precision,
+            cancelled,
         });
     }
 

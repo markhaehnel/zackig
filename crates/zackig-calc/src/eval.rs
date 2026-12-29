@@ -21,6 +21,7 @@ impl Value {
                 Binary::Div => q.reciprocal(n, precision),
                 _ => Err(CalcError::Dimensions),
             },
+            _ => Err(CalcError::Dimensions),
         }
     }
 }
@@ -90,6 +91,7 @@ pub(crate) fn run(program: Vec<Instruction>, ctx: &EvalContext) -> Result<Value,
                     Value::Quantity(q) => {
                         Value::Quantity(Quantity::new(q.magnitude.negate(), q.unit, precision)?)
                     }
+                    _ => return Err(CalcError::Dimensions.into()),
                 };
                 x
             }
@@ -123,5 +125,6 @@ pub(crate) fn run(program: Vec<Instruction>, ctx: &EvalContext) -> Result<Value,
             magnitude: q.magnitude.rendered()?,
             ..q
         }),
+        value => value,
     })
 }

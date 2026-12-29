@@ -2,8 +2,12 @@ mod eval;
 mod lexer;
 mod number;
 mod parser;
+mod time;
 mod units;
+mod zones;
+pub use time::Clock;
 pub use units::{Quantity, Unit};
+pub use zones::{Cities, resolve_city};
 
 pub use number::Number;
 use std::sync::{
@@ -14,6 +18,8 @@ use std::sync::{
 #[derive(Debug, Clone)]
 pub struct EvalContext {
     pub precision: u8,
+    pub now: jiff::Zoned,
+    pub cities: Cities,
     pub cancelled: Arc<AtomicBool>,
 }
 
@@ -21,6 +27,8 @@ impl Default for EvalContext {
     fn default() -> Self {
         Self {
             precision: 10,
+            now: jiff::Zoned::now(),
+            cities: zones::CITIES,
             cancelled: Arc::default(),
         }
     }
@@ -51,6 +59,10 @@ pub enum Outcome {
 pub enum Value {
     Scalar(Number),
     Quantity(Quantity),
+    Clock(Clock),
+    Date(jiff::civil::Date),
+    Duration(jiff::SignedDuration),
+    Zoned(jiff::Zoned),
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -61,6 +73,9 @@ pub enum CalcError {
     Domain,
     Dimensions,
     AmbiguousUnit,
+    UnknownCity,
+    AmbiguousTime,
+    NonexistentTime,
     Limit,
 }
 
@@ -75,9 +90,14 @@ pub fn evaluate(input: &str, ctx: &EvalContext) -> Outcome {
         return CalcError::Limit.into();
     }
     ctx.check()
-        .and_then(|_| lexer::lex(input))
-        .and_then(parser::parse)
-        .and_then(|program| eval::run(program, ctx))
+        .and_then(|_| {
+            let input = input.trim();
+            if parser::starts_time(input) {
+                time::evaluate(input, ctx)
+            } else {
+                eval::run(parser::parse(lexer::lex(input)?)?, ctx)
+            }
+        })
         .map(Outcome::Value)
         .unwrap_or_else(|outcome| outcome)
 }
