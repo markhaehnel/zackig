@@ -1,30 +1,29 @@
-use gpui_kit::{
-    App, AppContext, Bounds, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, px, size,
-};
-use zackig::Panel;
+use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+use gpui_kit::QuitMode;
+use zackig_platform::Instance;
 
-fn main() {
+fn main() -> std::io::Result<()> {
+    let dir = dirs::data_local_dir()
+        .ok_or_else(|| std::io::Error::other("Missing user data directory"))?
+        .join("Zackig");
+    let Some(instance) = Instance::acquire(&dir)? else {
+        eprintln!("Zackig is already running.");
+        return Ok(());
+    };
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .with_quit_mode(QuitMode::LastWindowClosed)
-        .run(|cx: &mut App| {
+        .run(move |cx| {
             gpui_kit::init(cx);
-            let bounds = Bounds::centered(None, size(px(600.), px(72.)), cx);
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Zackig".into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
-            let window = gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| Panel::new(window, cx))
-            });
+            let shortcut = HotKey::new(Some(Modifiers::ALT), Code::Space);
+            let task = zackig::start(cx, instance, shortcut);
             cx.spawn(async move |cx| {
-                window.await.expect("Failed to open Zackig");
-                cx.update(|cx| cx.activate(true));
+                if let Err(error) = task.await {
+                    eprintln!("Cannot open Zackig: {error}");
+                    cx.update(|cx| cx.quit());
+                }
             })
             .detach();
         });
+    Ok(())
 }

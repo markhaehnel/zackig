@@ -5,7 +5,27 @@ edition = "2024"
 publish = false
 
 [dependencies]
+dirs = "6"
+zackig-core = { path = "../zackig-core" }
+zackig-platform = { path = "../zackig-platform" }
+async-channel = "2"
+global-hotkey = "0.11"
 gpui-kit = "=1.2.0"
 
 [dev-dependencies]
+tempfile = "3"
+raw-window-handle = "0.6"
 gpui = { version = "=0.3.0", features = ["test-support"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+core-graphics = { version = "0.24", features = ["elcapitan"] }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSWindow", "NSApplication", "NSWorkspace", "NSRunningApplication"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSGeometry"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
+
+[[test]]
+name = "focus"
+harness = false

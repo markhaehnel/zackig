@@ -1,0 +1,416 @@
+//! Opt-in desktop test. A custom harness keeps AppKit on each child's main thread.
+//! Only the test executable knows how to accept probe commands.
+use global_hotkey::{
+    GlobalHotKeyManager,
+    hotkey::{Code, HotKey, Modifiers},
+};
+use gpui_kit::{AppContext, Bounds, WindowBounds, WindowOptions, px, size};
+use std::{
+    io::{BufRead, BufReader, Write},
+    process::{Child, Command, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+use zackig::{Panel, start};
+use zackig_platform::{Desktop, Instance, NativeDesktop};
+
+fn chord() -> HotKey {
+    HotKey::new(
+        Some(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT),
+        Code::KeyJ,
+    )
+}
+
+fn main() {
+    match std::env::args().nth(1).as_deref() {
+        Some("resident" | "conflict" | "a" | "b")
+            if std::env::var_os("ZACKIG_FOCUS_CHILD").is_some() =>
+        {
+            child()
+        }
+        _ if std::env::args().any(|a| a == "--ignored") => exercise(),
+        _ => {}
+    }
+}
+
+fn child() {
+    let role = std::env::args().nth(1).unwrap();
+    let resident = matches!(role.as_str(), "resident" | "conflict");
+    let guard = resident.then(|| {
+        Instance::acquire(&std::env::current_dir().unwrap())
+            .unwrap()
+            .unwrap_or_else(|| std::process::exit(2))
+    });
+    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
+        gpui_kit::init(cx);
+        let task = if let Some(guard) = guard {
+            start(cx, guard, chord())
+        } else {
+            let mut bounds = Bounds::centered(None, size(px(260.), px(110.)), cx);
+            bounds.origin.y += if role == "a" { px(-155.) } else { px(155.) };
+            bounds.origin.x += if role == "a" { px(-300.) } else { px(300.) };
+            gpui_kit::open_window(WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: None,
+                ..Default::default()
+            }, cx, |window, cx| cx.new(|cx| Panel::new(window, cx)))
+        };
+        let (tx, rx) = async_channel::unbounded();
+        thread::spawn(move || {
+            for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+                if tx.send_blocking(line).is_err() { break; }
+            }
+        });
+        cx.spawn(async move |cx| {
+            let (handle, panel) = task.await.unwrap();
+            cx.update(|cx| handle.update(cx, |_, _, cx| {
+                assert_eq!(panel.read(cx).shortcut_registered(), role == "resident", "Unexpected test shortcut registration");
+                println!("ready");
+            }).unwrap());
+            while let Ok(cmd) = rx.recv().await {
+                cx.update(|cx| handle.update(cx, |_, window, cx| {
+                    let desktop = NativeDesktop::new(window).unwrap();
+                    match cmd.as_str() {
+                        "status" => println!("status {} {} {}", desktop.visible(), desktop.key(), panel.read(cx).query() == "v"),
+                        "activate" if !resident => { cx.activate(true); window.activate_window(); }
+                        #[cfg(target_os = "macos")]
+                        "raise" if !resident => native::raise(window),
+                        "click" if !resident => native::click(window),
+                        "toggle" => {
+                            assert!(desktop.key());
+                            native::toggle(std::process::id());
+                            println!("toggled");
+                        }
+                        #[cfg(windows)]
+                        "grant" if !resident => {
+                            assert!(desktop.key());
+                            let pid = std::env::args().nth(2).unwrap().parse().unwrap();
+                            // SAFETY: the foreground witness grants only our disposable launcher.
+                            unsafe { assert_ne!(windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid), 0); }
+                            println!("granted");
+                        }
+                        _ => panic!("Unexpected command"),
+                    }
+                }).unwrap());
+            }
+            cx.update(|cx| cx.quit());
+        }).detach();
+    });
+}
+
+struct Probe {
+    child: Child,
+    replies: mpsc::Receiver<String>,
+}
+impl Probe {
+    fn spawn(role: &str, pid: u32, dir: &std::path::Path) -> Self {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .env("ZACKIG_FOCUS_CHILD", "1")
+            .current_dir(dir)
+            .args([role, &pid.to_string()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = child.stdout.take().unwrap();
+        let (tx, replies) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { child, replies }
+    }
+    fn ready(role: &str, pid: u32, dir: &std::path::Path) -> Self {
+        let p = Self::spawn(role, pid, dir);
+        assert_eq!(p.reply(), "ready");
+        p
+    }
+    fn reply(&self) -> String {
+        self.replies.recv_timeout(Duration::from_secs(12)).unwrap()
+    }
+    fn send(&mut self, cmd: &str) {
+        writeln!(self.child.stdin.as_mut().unwrap(), "{cmd}").unwrap();
+    }
+    fn expect(&mut self, status: &str) {
+        let start = Instant::now();
+        loop {
+            self.send("status");
+            let actual = self.reply();
+            if actual.starts_with(status) {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "wanted {status}, received {actual}"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+    fn toggle(&mut self) {
+        self.expect(FRONT);
+        self.send("toggle");
+        assert_eq!(self.reply(), "toggled");
+        thread::sleep(Duration::from_millis(45));
+    }
+    fn quit(&mut self, code: i32) {
+        self.child.stdin.take();
+        let start = Instant::now();
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                assert_eq!(status.code(), Some(code));
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+}
+impl Drop for Probe {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+const FRONT: &str = "status true true";
+const HIDDEN: &str = "status false false";
+
+fn exercise() {
+    #[cfg(target_os = "macos")]
+    native::preflight();
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    let mut panel = Probe::ready("resident", 0, dir);
+    Probe::spawn("resident", 0, dir).quit(2);
+    let pid = panel.child.id();
+    let mut b = Probe::ready("b", pid, dir);
+    let mut a = Probe::ready("a", pid, dir);
+    a.send("activate");
+    a.expect(FRONT);
+    panel.expect(HIDDEN);
+    #[cfg(windows)]
+    {
+        a.send("grant");
+        assert_eq!(a.reply(), "granted");
+    }
+    a.toggle();
+    panel.expect(FRONT);
+    native::key(pid, false);
+    panel.expect("status true true true");
+    native::key(pid, true);
+    panel.expect(HIDDEN);
+    a.expect(FRONT);
+    // All subsequent Windows activations must work without the test grant.
+    a.toggle();
+    panel.toggle();
+    panel.expect(HIDDEN);
+    a.toggle();
+    panel.expect(FRONT);
+    #[cfg(target_os = "macos")]
+    {
+        b.send("raise");
+        thread::sleep(Duration::from_millis(150));
+        panel.expect(FRONT);
+    }
+    b.send("click");
+    b.expect(FRONT);
+    panel.expect(HIDDEN);
+    for _ in 0..3 {
+        b.toggle();
+        panel.expect(FRONT);
+        native::key(pid, true);
+        panel.expect(HIDDEN);
+        b.expect(FRONT);
+    }
+    panel.quit(0);
+    let manager = GlobalHotKeyManager::new().unwrap();
+    manager.register(chord()).unwrap();
+    let mut conflict = Probe::ready("conflict", 0, dir);
+    println!("Checking first manual open");
+    conflict.expect(FRONT);
+    native::key(conflict.child.id(), true);
+    conflict.expect(HIDDEN);
+    println!("Checking second manual open");
+    Probe::spawn("resident", 0, dir).quit(2);
+    conflict.expect(FRONT);
+    conflict.quit(0);
+    manager.unregister(chord()).unwrap();
+    println!(
+        "Passed first edit, Escape, toggle, outside click, three repeats, duplicate rejection, unregistration and conflict recovery"
+    );
+}
+
+#[cfg(target_os = "macos")]
+mod native {
+    use core_graphics::{display::CGDisplay, event::*, event_source::*, geometry::CGPoint};
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSView, NSWindow, NSWorkspace};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    pub fn preflight() {
+        #[link(name = "CoreGraphics", kind = "framework")]
+        unsafe extern "C" {
+            fn CGPreflightPostEventAccess() -> bool;
+        }
+        // SAFETY: this only checks existing event-posting privileges.
+        assert!(
+            unsafe { CGPreflightPostEventAccess() },
+            "Event posting unavailable"
+        );
+    }
+    fn source() -> CGEventSource {
+        CGEventSource::new(CGEventSourceStateID::Private).unwrap()
+    }
+
+    pub fn toggle(pid: u32) {
+        let front = NSWorkspace::sharedWorkspace()
+            .frontmostApplication()
+            .unwrap();
+        assert_eq!(front.processIdentifier(), pid as i32);
+        for down in [true, false] {
+            let event = CGEvent::new_keyboard_event(source(), 38, down).unwrap();
+            event.set_flags(
+                CGEventFlags::CGEventFlagControl
+                    | CGEventFlags::CGEventFlagAlternate
+                    | CGEventFlags::CGEventFlagShift,
+            );
+            event.post(CGEventTapLocation::HID);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    pub fn key(pid: u32, escape: bool) {
+        for down in [true, false] {
+            let event =
+                CGEvent::new_keyboard_event(source(), if escape { 53 } else { 9 }, down).unwrap();
+            event.set_flags(CGEventFlags::empty());
+            event.post_to_pid(pid as i32);
+        }
+    }
+
+    pub fn raise(window: &gpui_kit::Window) {
+        let w = witness(window);
+        w.setLevel(3);
+        w.orderFrontRegardless();
+    }
+
+    fn witness(window: &gpui_kit::Window) -> objc2::rc::Retained<NSWindow> {
+        let RawWindowHandle::AppKit(raw) = HasWindowHandle::window_handle(window).unwrap().as_raw()
+        else {
+            unreachable!()
+        };
+        // SAFETY: GPUI owns the view during this main-thread callback.
+        unsafe { raw.ns_view.cast::<NSView>().as_ref() }
+            .window()
+            .unwrap()
+    }
+
+    pub fn click(window: &gpui_kit::Window) {
+        let w = witness(window);
+        let mut p = w.frame().origin;
+        p.x += 45.;
+        p.y += 45.;
+        let mtm = MainThreadMarker::new().unwrap();
+        assert_eq!(
+            NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(p, 0, mtm),
+            w.windowNumber()
+        );
+        let at = CGPoint::new(p.x, CGDisplay::main().bounds().size.height - p.y);
+        for kind in [CGEventType::LeftMouseDown, CGEventType::LeftMouseUp] {
+            CGEvent::new_mouse_event(source(), kind, at, CGMouseButton::Left)
+                .unwrap()
+                .post(CGEventTapLocation::HID);
+        }
+    }
+}
+
+#[cfg(windows)]
+mod native {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::{
+        Foundation::{HWND, POINT, RECT},
+        UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    };
+
+    fn foreground(pid: u32) -> HWND {
+        // SAFETY: only query the foreground handle and verify its process.
+        unsafe {
+            let w = GetForegroundWindow();
+            let mut actual = 0;
+            GetWindowThreadProcessId(w, &mut actual);
+            assert_eq!(actual, pid);
+            w
+        }
+    }
+    pub fn toggle(pid: u32) {
+        foreground(pid);
+        let keys = [VK_CONTROL, VK_MENU, VK_SHIFT, VK_J];
+        let mut events = Vec::new();
+        for key in keys.into_iter().chain(keys.into_iter().rev()) {
+            events.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: key,
+                        dwFlags: if events.len() >= 4 {
+                            KEYEVENTF_KEYUP
+                        } else {
+                            0
+                        },
+                        ..Default::default()
+                    },
+                },
+            });
+        }
+        // SAFETY: the single batch contains only the registered test chord.
+        unsafe {
+            assert_eq!(SendInput(8, events.as_ptr(), size_of::<INPUT>() as i32), 8);
+        }
+    }
+
+    pub fn key(pid: u32, escape: bool) {
+        let hwnd = foreground(pid);
+        let key = if escape { VK_ESCAPE } else { VK_V };
+        // SAFETY: address the verified launcher directly. No global typing.
+        unsafe {
+            assert_ne!(PostMessageW(hwnd, WM_KEYDOWN, key as usize, 1), 0);
+            assert_ne!(
+                PostMessageW(hwnd, WM_KEYUP, key as usize, 0xc0000001u32 as isize),
+                0
+            );
+        }
+    }
+
+    pub fn click(window: &gpui_kit::Window) {
+        let RawWindowHandle::Win32(raw) = HasWindowHandle::window_handle(window).unwrap().as_raw()
+        else {
+            unreachable!()
+        };
+        let hwnd = raw.hwnd.get() as HWND;
+        // SAFETY: send a click only over this witness's unobscured client area.
+        unsafe {
+            let mut r = RECT::default();
+            assert_ne!(GetWindowRect(hwnd, &mut r), 0);
+            let at = POINT {
+                x: (r.left + r.right) / 2,
+                y: (r.top + r.bottom) / 2,
+            };
+            assert_eq!(WindowFromPoint(at), hwnd);
+            assert_ne!(SetCursorPos(at.x, at.y), 0);
+            let events = [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP].map(|flags| INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dwFlags: flags,
+                        ..Default::default()
+                    },
+                },
+            });
+            assert_eq!(SendInput(2, events.as_ptr(), size_of::<INPUT>() as i32), 2);
+        }
+    }
+}

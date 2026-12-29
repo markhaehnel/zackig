@@ -1,0 +1,16 @@
+[package]
+name = "zackig-platform"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+zackig-core = { path = "../zackig-core" }
+raw-window-handle = "0.6"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSWindow", "NSView", "libc", "NSResponder", "NSWorkspace", "NSRunningApplication"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_System_RemoteDesktop"] }

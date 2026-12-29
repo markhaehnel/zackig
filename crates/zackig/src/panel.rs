@@ -7,7 +7,8 @@ use gpui_kit::{
 };
 
 pub struct Panel {
-    input: Entity<InputState>,
+    pub(crate) lifecycle: Option<crate::lifecycle::Lifecycle>,
+    pub(crate) input: Entity<InputState>,
     query: SharedString,
 }
 
@@ -24,6 +25,7 @@ impl Panel {
         .detach();
         input.update(cx, |field, cx| field.focus(window, cx));
         Self {
+            lifecycle: None,
             input,
             query: SharedString::default(),
         }
@@ -35,11 +37,35 @@ impl Panel {
 }
 
 impl Render for Panel {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .capture_key_down(
+                cx.listener(|panel, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    if panel.lifecycle.is_none() {
+                        return;
+                    }
+                    let mods = &event.keystroke.modifiers;
+                    match event.keystroke.key.as_str() {
+                        "escape" => panel.dispatch(zackig_core::Event::Escape, window, cx),
+                        "q" if (cfg!(target_os = "macos") && mods.platform)
+                            || (cfg!(windows) && mods.control) =>
+                        {
+                            cx.quit()
+                        }
+                        _ => return,
+                    }
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }),
+            )
             .size_full()
+            .flex_col()
+            .when(
+                self.lifecycle.is_some() && !self.shortcut_registered(),
+                |view| view.child("Shortcut unavailable. Launch Zackig again to reopen."),
+            )
             .flex()
-            .items_center()
+            .justify_center()
             .px(px(12.))
             .child(Input::new(&self.input))
     }
