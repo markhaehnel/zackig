@@ -2,14 +2,13 @@ use crate::{IconBytes, Registrations, ScanError, Target, visit};
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
-    os::windows::fs::MetadataExt,
     path::{Component, Path, PathBuf, Prefix},
 };
 use windows::{
     Win32::{
         Foundation::{ERROR_INSUFFICIENT_BUFFER, RPC_E_CHANGED_MODE, SIZE},
         Graphics::Gdi::*,
-        Storage::{FileSystem::GetDriveTypeW, Packaging::Appx::GetPackagesByPackageFamily},
+        Storage::{FileSystem::*, Packaging::Appx::GetPackagesByPackageFamily},
         System::{Com::*, Environment::ExpandEnvironmentStringsW},
         UI::Shell::*,
     },
@@ -56,6 +55,15 @@ pub fn roots() -> Vec<PathBuf> {
         .collect()
 }
 
+fn readable(attrs: u32) -> bool {
+    attrs
+        & (FILE_ATTRIBUTE_REPARSE_POINT.0
+            | FILE_ATTRIBUTE_OFFLINE.0
+            | FILE_ATTRIBUTE_RECALL_ON_OPEN.0
+            | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0)
+        == 0
+}
+
 pub(crate) fn local(path: &Path) -> bool {
     let Some(Component::Prefix(prefix)) = path.components().next() else {
         return false;
@@ -64,7 +72,25 @@ pub(crate) fn local(path: &Path) -> bool {
         return false;
     };
     let root = HSTRING::from(format!("{}:\\", drive as char));
-    path.is_absolute() && matches!(unsafe { GetDriveTypeW(&root) }, 2 | 3 | 5 | 6)
+    if !path.is_absolute() || !matches!(unsafe { GetDriveTypeW(&root) }, 2 | 3 | 5 | 6) {
+        return false;
+    }
+    // Test components in order so a junction is never followed to query
+    // its children. INVALID_FILE_ATTRIBUTES also fails the mask.
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        prefix.push(component);
+        match component {
+            Component::ParentDir => return false,
+            Component::Normal(_)
+                if !readable(unsafe { GetFileAttributesW(&HSTRING::from(prefix.as_os_str())) }) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 pub fn scan(paths: &[PathBuf], installed: bool) -> Result<Registrations, ScanError> {
@@ -93,14 +119,7 @@ pub fn scan(paths: &[PathBuf], installed: bool) -> Result<Registrations, ScanErr
 }
 
 fn directory(apps: &mut Registrations, root: &Path) -> Result<(), ScanError> {
-    visit(root, |path| {
-        // Do not traverse junctions or cloud placeholders.
-        if path
-            .symlink_metadata()
-            .map_or(true, |m| m.file_attributes() & 0x400 != 0)
-        {
-            return true;
-        }
+    visit(root, local, |path| {
         let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
             return false;
         };
@@ -147,7 +166,7 @@ fn link(path: &Path) -> Option<PathBuf> {
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         let file: IPersistFile = link.cast().ok()?;
-        file.Load(&HSTRING::from(path.as_os_str()), STGM_READ)
+        file.Load(&HSTRING::from(shell_path(path).as_os_str()), STGM_READ)
             .ok()?;
         let mut buf = vec![0; 32768];
         link.GetArguments(&mut buf).ok()?;
@@ -232,10 +251,17 @@ fn packages(apps: &mut Registrations) -> windows::core::Result<()> {
     Ok(())
 }
 
+// The shell rejects verbatim drive paths. Keep canonical identities and
+// simplify only when the legacy representation is unambiguous.
+pub(super) fn shell_path(path: &Path) -> &Path {
+    dunce::simplified(path)
+}
+
 pub fn icon(target: Target) -> Option<IconBytes> {
     let _com = Apartment::enter().ok()?;
     let path = match target {
-        Target::File(path) => HSTRING::from(path.as_os_str()),
+        Target::File(path) if local(&path) => HSTRING::from(shell_path(&path).as_os_str()),
+        Target::File(_) => return None,
         Target::Package(id) => HSTRING::from(format!(r"shell:AppsFolder\{id}")),
     };
     // SAFETY: release both GDI objects after copying the top-down BGRA bits.
@@ -290,5 +316,33 @@ fn bitmap_pixels(bitmap: HBITMAP) -> Option<IconBytes> {
             height,
             pixels,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_path_accepts_canonical_drive_names() {
+        let path = Path::new(r"\\?\C:\Apps\Probe.exe");
+        assert_eq!(shell_path(path), Path::new(r"C:\Apps\Probe.exe"));
+        let unc = Path::new(r"\\?\UNC\server\share\Probe.exe");
+        assert_eq!(shell_path(unc), unc);
+    }
+
+    #[test]
+    fn placeholders_and_reparse_points_are_not_read() {
+        for flag in [
+            FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_ATTRIBUTE_OFFLINE,
+            FILE_ATTRIBUTE_RECALL_ON_OPEN,
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+        ] {
+            assert!(!readable(FILE_ATTRIBUTE_DIRECTORY.0 | flag.0));
+            assert!(!readable(FILE_ATTRIBUTE_ARCHIVE.0 | flag.0));
+        }
+        assert!(readable(FILE_ATTRIBUTE_DIRECTORY.0));
+        assert!(!local(Path::new(r"\\?\UNC\server\share\app")));
     }
 }

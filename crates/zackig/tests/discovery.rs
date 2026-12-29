@@ -159,3 +159,21 @@ fn link_fixture(root: &Path, exe: &Path) {
     fs::remove_file(links.join("Second.lnk")).unwrap();
     assert_eq!(scan.scan_roots(&[links]).unwrap().entries().count(), 0);
 }
+
+#[test]
+fn redirected_roots_are_not_traversed() {
+    let dir = tempfile::tempdir().unwrap();
+    let nested = dir.path().join("nested");
+    fs::create_dir(&nested).unwrap();
+    let redirect = dir.path().join("redirect");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&nested, &redirect).unwrap();
+    #[cfg(windows)]
+    if std::os::windows::fs::symlink_dir(&nested, &redirect).is_err() {
+        // Unprivileged symlink creation requires Developer Mode.
+        assert!(!Discovery::valid_root(Path::new(r"\\server\share\apps")));
+        return;
+    }
+    assert!(!Discovery::valid_root(&redirect));
+    assert!(Discovery::default().scan_roots(&[redirect]).is_err());
+}

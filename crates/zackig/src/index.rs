@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc,
     },
     time::Duration,
@@ -32,6 +32,15 @@ impl Index {
         true
     }
 
+    fn publish_active(
+        &mut self,
+        cancelled: &AtomicBool,
+        generation: u64,
+        catalog: Catalog,
+    ) -> bool {
+        !cancelled.load(Ordering::Acquire) && self.publish(generation, catalog)
+    }
+
     pub(crate) fn icon(&self, id: &AppId) -> Option<Arc<RenderImage>> {
         self.icons.get(id)?.clone()
     }
@@ -41,7 +50,17 @@ pub(crate) struct Monitor {
     paths: Vec<PathBuf>,
     _worker: Task<()>,
     _stop: mpsc::SyncSender<()>,
-    cancelled: Arc<std::sync::atomic::AtomicBool>,
+    cancelled: Arc<AtomicBool>,
+}
+
+// Wait for 250 ms of quiet, capped at eight events or two seconds.
+// Further writes are coalesced by the one-slot channel during each scan.
+fn debounce(cancelled: &AtomicBool, mut receive: impl FnMut(Duration) -> bool) {
+    for _ in 0..8 {
+        if cancelled.load(Ordering::Acquire) || !receive(Duration::from_millis(250)) {
+            break;
+        }
+    }
 }
 
 impl Panel {
@@ -52,18 +71,16 @@ impl Panel {
         }
         let (stop, changes) = mpsc::sync_channel(1);
         let (tx, rx) = async_channel::bounded(1);
-        let version = Arc::new(AtomicU64::new(self.index.generation + 1));
-        let current = version.clone();
+        let mut generation = self.index.generation;
         let roots = paths.clone();
         let wake = stop.clone();
-        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancelled = Arc::new(AtomicBool::new(false));
         let done = cancelled.clone();
+        let retired = cancelled.clone();
         std::thread::spawn(move || {
-            let events = version.clone();
             let mut watcher = notify::RecommendedWatcher::new(
                 move |event: notify::Result<notify::Event>| {
                     if event.is_ok_and(|e| !e.kind.is_access()) {
-                        events.fetch_add(1, Ordering::Relaxed);
                         let _ = wake.try_send(());
                     }
                 },
@@ -81,31 +98,25 @@ impl Panel {
                 if done.load(Ordering::Acquire) {
                     break;
                 }
-                let generation = version.load(Ordering::Relaxed);
+                generation += 1;
                 let desktop = Arc::new(Discovery::default());
                 if let Ok(catalog) = desktop.scan(&roots)
-                    && tx.force_send((generation, desktop, catalog)).is_err()
+                    && tx.send_blocking((generation, desktop, catalog)).is_err()
                 {
                     break;
                 }
                 // Filesystem events cover installed/portable roots. Periodically
                 // reconcile registry-only changes and unavailable watchers.
                 if changes.recv_timeout(Duration::from_secs(300)).is_ok() {
-                    while !done.load(Ordering::Acquire)
-                        && changes.recv_timeout(Duration::from_millis(250)).is_ok()
-                    {
-                    }
+                    debounce(&done, |delay| changes.recv_timeout(delay).is_ok());
                 }
-                version.fetch_add(1, Ordering::Relaxed);
             }
         });
         let worker = cx.spawn(async move |panel, cx| {
             while let Ok((generation, desktop, catalog)) = rx.recv().await {
                 if panel
                     .update(cx, |panel, cx| {
-                        if generation == current.load(Ordering::Relaxed)
-                            && panel.index.publish(generation, catalog)
-                        {
+                        if panel.index.publish_active(&retired, generation, catalog) {
                             if let Some(life) = &mut panel.lifecycle {
                                 life.desktop.discovery = desktop;
                             }
@@ -168,5 +179,37 @@ impl Drop for Monitor {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Release);
         let _ = self._stop.try_send(());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sustained_changes_allow_progress() {
+        let active = AtomicBool::new(false);
+        let mut index = Index::default();
+        let mut calls = 0;
+        // An event arrives on every receive, even during the scan.
+        debounce(&active, |_| {
+            calls += 1;
+            assert!(calls <= 8);
+            true
+        });
+        assert!(calls > 0);
+        assert!(index.publish_active(&active, 1, Catalog::default()));
+        assert!(index.publish_active(&active, 2, Catalog::default()));
+    }
+
+    #[test]
+    fn replaced_configuration_rejects_late_answers() {
+        let old = AtomicBool::new(false);
+        let current = AtomicBool::new(false);
+        let mut index = Index::default();
+        old.store(true, Ordering::Release);
+        assert!(index.publish_active(&current, 2, Catalog::default()));
+        assert!(!index.publish_active(&old, 3, Catalog::default()));
+        assert_eq!(index.generation, 2);
     }
 }

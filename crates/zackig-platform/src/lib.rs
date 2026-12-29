@@ -244,14 +244,7 @@ impl Discovery {
         self.collect(paths, false)
     }
     pub fn valid_root(path: &Path) -> bool {
-        #[cfg(windows)]
-        if !catalog::local(path) {
-            return false;
-        }
-        path.is_absolute()
-            && path
-                .canonicalize()
-                .is_ok_and(|root| root.parent().is_some() && root.is_dir())
+        catalog::local(path) && path.parent().is_some() && path.is_dir()
     }
     pub fn standard_roots() -> Vec<PathBuf> {
         catalog::roots()
@@ -274,24 +267,29 @@ impl Discovery {
     }
 }
 
-fn visit(root: &Path, mut inspect: impl FnMut(&Path) -> bool) -> Result<(), ScanError> {
-    if !Discovery::valid_root(root) {
+// A pre-order iterator can open a directory before yielding its entry.
+// Check the path before inspection and descent, including the root itself.
+fn visit(
+    root: &Path,
+    local: impl Fn(&Path) -> bool,
+    mut inspect: impl FnMut(&Path) -> bool,
+) -> Result<(), ScanError> {
+    if !local(root) || root.parent().is_none() || !root.is_dir() {
         return Err(ScanError);
     }
-    let mut walk = walkdir::WalkDir::new(root.canonicalize().map_err(|_| ScanError)?)
-        .sort_by_file_name()
-        .follow_root_links(false)
-        .into_iter();
-    while let Some(entry) = walk.next() {
-        match entry {
-            Ok(entry) if !entry.path_is_symlink() => {
-                if inspect(entry.path()) && entry.file_type().is_dir() {
-                    walk.skip_current_dir();
-                }
-            }
-            Err(error) if error.depth() == 0 => return Err(ScanError),
-            _ => {}
+    let mut pending = vec![root.to_owned()];
+    while let Some(path) = pending.pop() {
+        if !local(&path) || inspect(&path) || !path.is_dir() {
+            continue;
         }
+        let entries = match path.read_dir() {
+            Ok(entries) => entries,
+            Err(_) if path != root => continue,
+            Err(_) => return Err(ScanError),
+        };
+        let mut children: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        children.sort_unstable();
+        pending.extend(children.into_iter().rev());
     }
     Ok(())
 }
