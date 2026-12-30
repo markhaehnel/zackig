@@ -1,5 +1,6 @@
 #[cfg(windows)]
 mod classic;
+mod licenses;
 mod panel;
 mod panel_style;
 

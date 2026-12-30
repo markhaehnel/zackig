@@ -106,6 +106,7 @@ fn tray(tx: async_channel::Sender<String>) -> gpui_kit::Result<tray_icon::TrayIc
     };
     let menu = Menu::with_items(&[
         &MenuItem::with_id("config", "Open Config", true, None),
+        &MenuItem::with_id("licenses", "Licenses", true, None),
         &MenuItem::with_id("quit", "Quit Zackig", true, None),
     ])?;
     MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event| {
@@ -384,6 +385,7 @@ impl Panel {
         // this window. Reconcile a missed callback before the next layout.
         #[cfg(target_os = "macos")]
         cx.observe_in(&cx.entity(), window, |panel, _, window, cx| {
+            let rows = panel.layout_rows();
             let Some(life) = &mut panel.lifecycle else {
                 return;
             };
@@ -391,7 +393,7 @@ impl Panel {
             let Some(reveal) = &mut life.reveal else {
                 return;
             };
-            let rect = zackig_core::layout(area, panel.router.rows().len());
+            let rect = zackig_core::layout(area, rows);
             if reveal.target != rect.height || reveal.height != reveal.target {
                 let reduce = cx.reduce_motion() || life.desktop.reduce_motion();
                 reveal.advance(rect.height, Instant::now(), reduce);
@@ -425,8 +427,9 @@ impl Panel {
         cx.spawn_in(window, async move |panel, cx| {
             while let Ok(cmd) = menu_rx.recv().await {
                 if panel
-                    .update_in(cx, |panel, _, cx| match cmd.as_str() {
+                    .update_in(cx, |panel, window, cx| match cmd.as_str() {
                         "config" => panel.open_config(cx),
+                        "licenses" => panel.open_licenses(window, cx),
                         "quit" => cx.quit(),
                         _ => (),
                     })
@@ -534,7 +537,7 @@ impl Panel {
         }
     }
 
-    fn manual_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn manual_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(life) = &self.lifecycle else { return };
         let target = life.capture(&self.session);
         self.dispatch(Event::Open(target), window, cx);
@@ -575,6 +578,7 @@ impl Panel {
             self.refresh_results();
         }
         for effect in effects {
+            let rows = self.layout_rows();
             let Some(life) = &mut self.lifecycle else {
                 break;
             };
@@ -595,19 +599,21 @@ impl Panel {
                 Effect::Show(id) => {
                     life.expiry = None;
                     life.area = Some(life.desktop.work_area(self.display, prior));
-                    if !life.place(self.router.rows().len()) {
+                    if !life.place(rows) {
                         self.dispatch(Event::Failed(Failure::Show(id)), window, cx);
                         break;
                     }
                     #[cfg(target_os = "macos")]
                     {
-                        let height =
-                            zackig_core::layout(life.area.unwrap(), self.router.rows().len())
-                                .height;
+                        let height = zackig_core::layout(life.area.unwrap(), rows).height;
                         life.reveal = Some(Reveal::new(height, Instant::now()));
                         life.desktop.layout_glass(height);
                     }
-                    self.input.update(cx, |field, cx| field.focus(window, cx));
+                    if let Some(licenses) = &self.licenses {
+                        licenses.focus.focus(window, cx);
+                    } else {
+                        self.input.update(cx, |field, cx| field.focus(window, cx));
+                    }
                     life.activation =
                         Some(cx.observe_window_activation(window, move |panel, w, cx| {
                             if !w.is_window_active()
@@ -622,6 +628,7 @@ impl Panel {
                     let result = finish_hide(&mut life.activation, life.desktop.hide());
                     if result.is_ok() {
                         life.area = None;
+                        self.licenses = None;
                     }
                     result
                 }
@@ -655,7 +662,7 @@ impl Panel {
     pub(crate) fn resize_results(&self) {
         if let Some(life) = &self.lifecycle
             && life.area.is_some()
-            && !life.place(self.router.rows().len())
+            && !life.place(self.layout_rows())
         {
             eprintln!("Cannot resize launcher");
         }

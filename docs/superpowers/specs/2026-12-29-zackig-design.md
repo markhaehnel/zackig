@@ -2,6 +2,8 @@
 
 29 December 2026 · Approved by Mark
 
+> This is the original v1 design. The project now publishes [release builds](../../../README.md#get-zackig) and enables [currency conversion](../../currency.md) by default.
+
 Zackig is a keyboard launcher and calculator for macOS and Windows. Mark wants the shortcuts and habits he uses in Alfred to work on his Windows machine too. The everyday test is whether he can open a familiar app or work out an expression without breaking concentration.
 
 Zackig replaces the working title Dash. The existing folder and throwaway benchmarks keep their historical names. Start with personal builds, keep the work private, and preserve the option to open-source it later. Write repository material in English. No public release, license selection, store distribution or signing infrastructure is part of v1.
@@ -107,7 +109,7 @@ Start a curated catalog with length, area, volume, mass, speed, temperature, tim
 - Format for the system locale by default, with a configurable override. Proposed display precision is ten significant digits for approximations. Show exact integers in full within size limits.
 - Enter copies a plain numerical value with no grouping or units. Shift + Enter copies the localized formatted result. Proposed plain duration output is decimal hours unless the user requested a specific unit. Preserve clock and date notation. Allow an independent clipboard locale.
 - Keep ans as the last confirmed typed result, including units. Proposed confirmation points are successful copy and Tab. Live results never replace ans. Tab continues from a typed value even if its display was rounded. Preserve that value while appending operations, and invalidate it when the displayed operand itself is edited. Test a third followed by multiplication by three. Clear ans on quit.
-- Currency conversion is in v1, disabled by default. When enabled, fetch a rate table in the background, cache it separately, show its age, and use cached rates offline. Proposed refresh interval is daily. Never send queries or amounts. Show unavailable when no rate exists. Disabling the feature stops refreshes and currency results. Include feed selection, usage terms, cache freshness and an opt-in live refresh test in the currency milestone. Earlier personal builds can use fixtures. A working opt-in feed is part of v1 acceptance.
+- The original v1 design made currency conversion opt-in. When enabled, fetch a rate table in the background, cache it separately, show its age, and use cached rates offline. Proposed refresh interval is daily. Never send queries or amounts. Show unavailable when no rate exists. Disabling the feature stops refreshes and currency results. Include feed selection, usage terms, cache freshness and an opt-in live refresh test in the currency milestone. Earlier personal builds can use fixtures. A working opt-in feed is part of v1 acceptance.
 
 ## Architecture and persistence
 

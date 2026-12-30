@@ -1,13 +1,17 @@
-# Optional currency conversion
+# Currency conversion
 
-Currency conversion starts off. To enable it in the resident launcher, set the following in `config.toml`.
+Currency conversion is on by default. Try `100 USD in EUR`, `5€ in $`, or `5 Schweizer Franken in Euro`. You can mix ISO codes, symbols, and common English or German currency names.
+
+Zackig reads `$` as USD, `£` as GBP, and `¥` as JPY. Use explicit codes to distinguish currencies that share a symbol. In a weight conversion such as `5 pounds in kg`, pounds means `lb`.
+
+To turn off currency conversions and background rate downloads, edit the `[currency]` section in [your config](settings.md).
 
 ```toml
 [currency]
-enabled = true
+enabled = false
 ```
 
-Set `enabled = false` to cancel refreshes and remove currency results. The last valid snapshot stays in the app cache (`rates.redb`) for future offline use.
+An existing `enabled = false` continues to apply after an update. Zackig keeps the last valid rates in `rates.redb` for future offline use.
 
 ## Source selection
 
@@ -19,7 +23,7 @@ The request needs no key and contains no query text, calculation, amount or sele
 
 ## Timing
 
-On enable, Zackig loads the cache and refreshes in the background if missing or at least 24 hours since the last success. While enabled it checks once a minute. Failed fetches leave the previous table available and retry after 15 minutes, doubling up to 24 hours. Without a usable rate the conversion is unavailable.
+At startup or when you enable currency conversion, Zackig loads the cache and refreshes in the background if the cache is missing or the last successful fetch was at least 24 hours ago. While enabled it checks once a minute. Failed fetches leave the previous table available and retry after 15 minutes, doubling up to 24 hours. Without a usable rate the conversion is unavailable.
 
 If a cache write fails, Zackig retries it once after one second without contacting the provider. A second failure emits a diagnostic and leaves the new rates in memory. Restarting then uses the last successfully saved snapshot, if any.
 

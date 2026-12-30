@@ -2,5 +2,8 @@
 members = ["crates/zackig-calc", "crates/zackig", "crates/zackig-core", "crates/zackig-platform"]
 resolver = "3"
 
+[workspace.package]
+license = "GPL-3.0-only"
+
 [profile.release]
 strip = true

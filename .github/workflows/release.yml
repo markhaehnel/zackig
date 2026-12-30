@@ -117,9 +117,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
           TAG: ${{ github.ref_name }}
           PRERELEASE: ${{ needs.version.outputs.prerelease }}
         run: |
+          printf '## Source and build\n\n[Download the source ZIP for %s](%s/%s/archive/refs/tags/%s.zip).\n' \
+            "$TAG" "$SERVER_URL" "$GH_REPO" "$TAG" > release-notes.md
+          cat >> release-notes.md <<'EOF'
+
+          Extract the source ZIP and run the following from the workspace root with stable Rust. On macOS, use Apple Silicon and Xcode with the Metal toolchain. On Windows, use x64 with MSVC and the Windows SDK.
+
+          ```sh
+          cargo fetch --locked
+          cargo build --release --locked -p zackig --bin zackig
+          ```
+
+          The fetch command downloads the exact dependency sources pinned in `Cargo.lock` from crates.io. The executable is written to `target/release/`. Choose **Licenses** in Zackig to read the GPLv3 and third-party license texts.
+          EOF
           gh release create "$TAG" --verify-tag --generate-notes --prerelease="$PRERELEASE" \
+            --notes-file release-notes.md \
             release-assets/zackig-macos-aarch64.tar.gz \
             release-assets/zackig-windows-x86_64.zip

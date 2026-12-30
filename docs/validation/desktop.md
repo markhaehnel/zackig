@@ -23,5 +23,6 @@ Record each result or skip with revision, lockfile hash, OS, toolchain, hardware
 - [ ] Verify Escape, toggle, copying and outside clicks with multiple windows and minimized targets. Check reveal and new-instance behavior against the disposable app.
 - [ ] On already provisioned macOS profiles compare unavailable or denied Accessibility with opted-in precise control. Check ordinary activation and no permission prompt. On Windows record whether foreground policy denied activation and whether clicking the panel recovered focus.
 - [ ] Check the actual default shortcut on a disposable account, including first-launch conflict recovery, without changing OS bindings. Confirm tray/menu quit releases it.
+- [ ] Open **Licenses** from the launcher and from the menu bar or tray. Check that the Zackig and third-party texts are readable offline, then return to the search and continue typing.
 
 These manual checks remain unverified unless a host report records them. An injected copy failure does not establish OS permission behavior.

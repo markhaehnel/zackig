@@ -1,47 +1,41 @@
 # Zackig
 
-A private keyboard launcher and calculator for macOS and Windows. Build on the desktop you want to use, with stable Rust (edition 2024) and the native development tools. The tested setups use Xcode on macOS and MSVC with the Windows SDK on Windows.
+Zackig is a keyboard launcher and calculator for macOS and Windows. Open apps, do quick math, and convert units, currencies, and time zones from the same search box.
+
+## Get Zackig
+
+Download the archive for your platform from [GitHub Releases](https://github.com/markhaehnel/zackig/releases).
+
+- **macOS (Apple Silicon)** — Extract the `.tar.gz` and run `./zackig` from the extracted folder in Terminal.
+- **Windows (x64)** — Extract the `.zip` and run `zackig.exe`.
+
+Zackig stays in the menu bar or system tray. Choose **Quit Zackig** there to stop it. Release builds ship without distribution signing or notarization.
+
+## Use Zackig
+
+Press <kbd>Option</kbd> + <kbd>Space</kbd> on macOS or <kbd>Alt</kbd> + <kbd>Space</kbd> on Windows. Type an app name, use the arrow keys to select it, and press <kbd>Enter</kbd> to open or focus it. Zackig learns which apps you pick for each search.
+
+Try `1 / 3`, `5 pounds in kg`, or `100 USD in EUR`. With a calculation selected, press <kbd>Enter</kbd> to copy the value, <kbd>Shift</kbd> + <kbd>Enter</kbd> to copy the formatted result, or <kbd>Tab</kbd> to keep calculating at full precision. Press <kbd>Esc</kbd> to dismiss the launcher.
+
+## Settings and privacy
+
+Choose **Open Config** in the menu bar or tray, or press <kbd>Command</kbd> + <kbd>,</kbd> on macOS or <kbd>Ctrl</kbd> + <kbd>,</kbd> on Windows while Zackig is open. The config lets you change the shortcut, add aliases, or enable launch at login. See [settings and local data](docs/settings.md) for defaults and config locations.
+
+Searches, calculations, and learned rankings stay on your device. Currency conversion is on by default and uses a rate table downloaded from Frankfurter. See the [currency guide](docs/currency.md) for examples and how to turn it off.
+
+## Build from source
+
+Use stable Rust. On macOS, install Xcode with the Metal toolchain. On Windows, install MSVC and the Windows SDK.
 
 ```sh
-cargo test --workspace --locked
-cargo build --workspace --release --locked
 cargo run --release --locked -p zackig
+cargo test --workspace --locked
 ```
 
-You can also run `target/release/zackig` or `target\release\zackig.exe` directly. Keep the executable in a stable location if enabling launch at login. Start one instance per session. Choose **Quit Zackig** from the menu bar or tray to exit. Escape only dismisses the window.
+The [release workflow](.github/workflows/release.yml) builds both platforms when a `v`-prefixed version tag is pushed. For desktop testing, see the [validation guide](docs/validation/desktop.md).
 
-## Releases
+## License
 
-Push a `v`-prefixed semantic version tag to build and publish a GitHub Release. For example, tag the release commit with `git tag -a v1.2.3 -m "Zackig v1.2.3"` and push it with `git push origin v1.2.3`. A tag such as `v1.2.3-rc.1` publishes a prerelease.
+Copyright © 2026 Mark Hähnel. Zackig is licensed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`).
 
-Each release includes a standalone macOS executable for Apple Silicon in a `.tar.gz` archive and a Windows x64 executable in a `.zip` archive. The workflow ships these builds without distribution signing or notarization.
-
-## Daily use
-
-Press Option + Space or Alt + Space. Type an app name, use the arrows to select and press Enter to launch or focus. Shift + Enter requests another instance when supported. Command/Control + Enter reveals an available target. Up in an empty field recalls completed queries. Escape keeps the draft selected on reopening for 30 seconds by default.
-
-Try `1 / 3`, press Tab and append ` * 3` to continue with full precision. Enter copies the plain value and Shift + Enter copies the formatted result. Copy and Tab update `ans`. Calculation history and drafts stay in memory until quit.
-
-Currency inputs can mix ISO codes, symbols and common English or German names. Try `5€ in $`, `€5 to USD`, `5 Euro in Dollar`, `5 Schweizer Franken in Euro` or `5 Canadian dollars to yen`. Symbols work on either side of the amount. Names are case-insensitive.
-
-Dollar ($) means USD, pound or Pfund (£) means GBP, and yen (¥) means JPY. Use explicit codes for other currencies. In weight conversions like `5 pounds in kg`, pounds still means lb.
-
-## Settings and recovery
-
-Open [config.toml](crates/zackig/assets/config.toml) via the menu or Command/Control + comma. The first run creates a personal copy. Edit the existing tables and save. Platform tables override matching shared keys. If the shortcut is taken, choose a free chord such as `hotkey = "Ctrl+Alt+Shift+J"` in `[general]`. Invalid reloads retain the last working settings. Correct the indicated line and save again. To recover defaults, quit, rename the config as a backup and restart.
-
-| Data | macOS | Windows |
-| --- | --- | --- |
-| Settings | `~/Library/Application Support/Zackig/config.toml` | `%APPDATA%\Zackig\config.toml` |
-| Learned app associations and usage | `~/Library/Application Support/Zackig/learning.redb` | `%LOCALAPPDATA%\Zackig\learning.redb` |
-| Rebuildable app metadata, icons and rates | `~/Library/Caches/Zackig/Cache/` | `%LOCALAPPDATA%\Zackig\Cache\` |
-
-Quit before moving data. Preserve damaged learning data for recovery. A fresh database starts with no learned rankings. Removing `rates.redb` loses offline conversion until the next successful refresh.
-
-## Opt-ins and limits
-
-Launch at login and precise macOS window control default to off. Ordinary macOS activation targets the application. Precise control needs Accessibility access. Minimized windows, additional instances, reveal actions and foreground activation depend on the target and OS. On Windows, click the panel if the OS denies foreground activation.
-
-Currency conversion is on by default. Try `100 USD in EUR`. To opt out, set `enabled = false` under `[currency]`. The only rate request is a background fetch of the [Frankfurter EUR table](https://api.frankfurter.dev/v2/rates?base=EUR). Conversion runs locally. No amounts or searches are sent. Expect daily refreshes, dated results and a stale warning after 72 hours. The last valid table works offline. Without a table, rates are unavailable. Disabling currency stops refresh and conversion. See [Frankfurter](https://frankfurter.dev/) for source details and terms.
-
-See [desktop acceptance](docs/validation/desktop.md) for manual checks and [performance](docs/validation/performance.md) for repeatable release probes. Automated checks leave physical input, native IME and mixed-display behavior to attended verification.
+Choose **Licenses** in the launcher, menu bar, or tray to read the license and third-party notices offline.

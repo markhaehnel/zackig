@@ -1,8 +1,9 @@
-use crate::{panel_style::PanelStyle, worker::Worker};
+use crate::{licenses::Licenses, panel_style::PanelStyle, worker::Worker};
 use gpui_kit::{
     Entity, ScrollHandle, Window,
+    component::button::{Button, ButtonVariants},
     component::input::{Input, InputEditsEvent, InputState},
-    component::{ActiveTheme, Icon, Theme, ThemeMode},
+    component::{ActiveTheme, Icon, Sizable, Theme, ThemeMode},
     div,
     prelude::*,
     px,
@@ -86,6 +87,7 @@ pub struct Panel {
     pending: Option<Arc<AtomicBool>>,
     action_error: Option<ActionError>,
     scroll: ScrollHandle,
+    pub(crate) licenses: Option<Licenses>,
     pub(crate) lifecycle: Option<crate::lifecycle::Lifecycle>,
     pub(crate) input: Entity<InputState>,
     pub(crate) session: Session,
@@ -148,6 +150,7 @@ impl Panel {
             pending: None,
             action_error: None,
             scroll: ScrollHandle::new(),
+            licenses: None,
             lifecycle: None,
             input,
             session: Session::default(),
@@ -540,6 +543,44 @@ impl Panel {
         }
     }
 
+    pub(crate) fn open_licenses(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_action(false);
+        self.licenses.get_or_insert_with(|| Licenses::new(cx));
+        if self.session.active().is_none() {
+            self.manual_open(window, cx);
+            return;
+        }
+        self.focus_panel(window, cx);
+        #[cfg(windows)]
+        self.resize_results();
+        cx.notify();
+    }
+
+    pub(crate) fn close_licenses(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.licenses = None;
+        self.focus_panel(window, cx);
+        #[cfg(windows)]
+        self.resize_results();
+        cx.notify();
+    }
+
+    fn focus_panel(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(licenses) = &self.licenses {
+            licenses.focus.focus(window, cx);
+        } else {
+            self.input.update(cx, |field, cx| field.focus(window, cx));
+        }
+    }
+
+    pub(crate) fn layout_rows(&self) -> usize {
+        if self.licenses.is_some() {
+            // Give the license text the same space as a full list of results.
+            usize::MAX
+        } else {
+            self.router.rows().len()
+        }
+    }
+
     fn monitoring_warning(&self) -> Option<String> {
         if self.config_error().is_some() || self.action_error.is_some() {
             return None;
@@ -562,10 +603,6 @@ impl Panel {
 
 impl Render for Panel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.load_icons(self.scroll.top_item(), cx);
-        let hint = modifiers(&window.modifiers());
-        let rendered = self.router.current();
-        let rendered_generation = self.row_generation;
         let surface = div().size_full();
         #[cfg(target_os = "macos")]
         let (surface, style, radius) = {
@@ -577,8 +614,27 @@ impl Render for Panel {
         };
         #[cfg(windows)]
         let (style, radius) = (PanelStyle::classic(cx.theme().is_dark()), 15.);
-        surface
+        let surface = surface
             .key_context("Zackig")
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .rounded(px(radius))
+            .border_1()
+            .border_color(style.border)
+            .bg(style.fill)
+            .text_color(style.text);
+        if let Some(licenses) = &self.licenses {
+            return surface
+                .child(licenses.render(&style, cx))
+                .into_any_element();
+        }
+
+        self.load_icons(self.scroll.top_item(), cx);
+        let hint = modifiers(&window.modifiers());
+        let rendered = self.router.current();
+        let rendered_generation = self.row_generation;
+        surface
             .on_modifiers_changed(cx.listener(|_, _, _, cx| cx.notify()))
             .capture_key_down(cx.listener(
                 move |panel, event: &gpui_kit::KeyDownEvent, window, cx| {
@@ -654,6 +710,9 @@ impl Render for Panel {
                         {
                             panel.open_config(cx)
                         }
+                        "l" if mods.shift && modifiers(mods).is_some_and(|m| m.primary) => {
+                            panel.open_licenses(window, cx)
+                        }
                         "q" if (cfg!(target_os = "macos") && mods.platform)
                             || (cfg!(windows) && mods.control) =>
                         {
@@ -665,14 +724,6 @@ impl Render for Panel {
                     cx.stop_propagation();
                 },
             ))
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .rounded(px(radius))
-            .border_1()
-            .border_color(style.border)
-            .bg(style.fill)
-            .text_color(style.text)
             .child(
                 div()
                     .h(px(FIELD_HEIGHT as f32 - 2.))
@@ -716,6 +767,16 @@ impl Render for Panel {
                                         .text_size(px(24.))
                                         .text_color(style.text),
                                 ),
+                            )
+                            .child(
+                                Button::new("open-licenses")
+                                    .small()
+                                    .ghost()
+                                    .label("Licenses")
+                                    .tab_stop(false)
+                                    .on_click(cx.listener(|panel, _, window, cx| {
+                                        panel.open_licenses(window, cx)
+                                    })),
                             );
                         #[cfg(target_os = "macos")]
                         let query = query.child(style.keycap("esc"));
@@ -754,6 +815,7 @@ impl Render for Panel {
                         ),
                 )
             })
+            .into_any_element()
     }
 }
 
@@ -768,6 +830,37 @@ mod tests {
     use gpui_kit::base::Root;
     use std::time::Duration;
     use zackig_core::Event;
+
+    #[gpui::test]
+    fn closing_licenses_returns_keyboard_focus_to_the_existing_query(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut panel = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                let mut panel = Panel::new(window, cx);
+                panel.session.apply(Event::Open(None), Duration::ZERO);
+                panel
+            });
+            panel = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let panel = panel.unwrap();
+        cx.simulate_input("1 + 2");
+        cx.simulate_keystrokes(if cfg!(windows) {
+            "ctrl-shift-l"
+        } else {
+            "cmd-shift-l"
+        });
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| assert!(panel.licenses.is_some()));
+
+        cx.simulate_keystrokes("escape");
+        cx.simulate_input(" + 3");
+        panel.read_with(cx, |panel, _| {
+            assert!(panel.licenses.is_none());
+            assert_eq!(panel.query(), "1 + 2 + 3");
+        });
+    }
 
     #[gpui::test]
     fn offline_rates_reload_in_editor(cx: &mut TestAppContext) {
