@@ -122,7 +122,7 @@ impl Default for Config {
             output_locale: "system".into(),
             clipboard_locale: "system".into(),
             precision: 10,
-            currency_enabled: false,
+            currency_enabled: true,
             additional_paths: vec![],
             exclude: vec![],
             aliases: BTreeMap::new(),

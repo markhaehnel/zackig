@@ -1,4 +1,5 @@
 mod currency;
+mod currency_input;
 pub use currency::{Code, Money, RateTable};
 mod format;
 pub use format::{FormatOptions, Formats, format_value};
@@ -137,9 +138,12 @@ pub fn evaluate(input: &str, ctx: &EvalContext) -> Outcome {
                     return time::resume(ans.clone(), input[3..].trim(), ctx);
                 }
             }
-            let mut tokens = lexer::lex(input)?;
+            let mut tokens = lexer::lex(input, ctx.currency_enabled)?;
             if prefix.is_some() {
                 tokens.insert(0, lexer::Token::Bound);
+            }
+            if ctx.currency_enabled {
+                currency_input::normalize(&mut tokens, ctx);
             }
             eval::run(parser::parse(tokens, ctx)?, ctx)
         })

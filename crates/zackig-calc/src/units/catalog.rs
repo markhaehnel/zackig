@@ -121,6 +121,9 @@ impl Unit {
             })
             .map(|(unit, _)| *unit)
     }
+    pub(crate) fn is_mass(self) -> bool {
+        self.dimensions == MASS
+    }
     pub(crate) fn is_time(self) -> bool {
         self.dimensions == TIME
     }

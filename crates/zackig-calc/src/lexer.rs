@@ -10,7 +10,7 @@ pub(crate) enum Token<'a> {
     Symbol(char),
 }
 
-pub(crate) fn lex(mut input: &str) -> Result<Vec<Token<'_>>, Outcome> {
+pub(crate) fn lex(mut input: &str, currency_enabled: bool) -> Result<Vec<Token<'_>>, Outcome> {
     let mut tokens = Vec::new();
     while let Some(c) = input.chars().next() {
         let len = match c {
@@ -36,6 +36,7 @@ pub(crate) fn lex(mut input: &str) -> Result<Vec<Token<'_>>, Outcome> {
             '0'..='9' | '.' | ',' => Token::Literal(part),
             'a'..='z' | 'A'..='Z' => Token::Word(part),
             '+' | '-' | '/' | '*' | '^' | '%' | '(' | ')' | '°' | '²' | '³' => Token::Symbol(c),
+            '€' | '$' | '£' | '¥' if currency_enabled => Token::Symbol(c),
             _ if c.is_whitespace() => continue,
             _ => return Err(Outcome::NoMatch),
         });

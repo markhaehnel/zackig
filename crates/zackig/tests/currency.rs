@@ -99,3 +99,63 @@ fn offline_rates_repair_corrupted_cache() {
     assert_eq!(saved, 789);
     assert!(loaded.rows().eq(table.rows()));
 }
+
+#[test]
+fn currency_input_accepts_symbols_and_local_names() {
+    let rates = RateTable::new(
+        "EUR",
+        &[
+            ("USD", "1.25", "2026-03-10"),
+            ("GBP", "0.80", "2026-03-10"),
+            ("CHF", "0.95", "2026-03-10"),
+            ("CAD", "1.50", "2026-03-10"),
+            ("JPY", "160", "2026-03-10"),
+        ],
+    )
+    .unwrap();
+    let mut ctx = EvalContext {
+        currency_enabled: true,
+        rates: Some(rates.into()),
+        ..Default::default()
+    };
+    for (input, canonical) in [
+        ("5€ in $", "5 EUR in USD"),
+        ("€5 in USD", "5 EUR in USD"),
+        ("$ 5 to €", "5 USD to EUR"),
+        ("5£ in €", "5 GBP in EUR"),
+        ("5,50 € in $", "5.5 EUR in USD"),
+        ("£5 in Euro", "5 GBP in EUR"),
+        ("5 British pounds to Japanese yen", "5 GBP to JPY"),
+        ("5 Euro in Dollar", "5 EUR in USD"),
+        ("5 EUROS TO Dollars", "5 EUR to USD"),
+        ("5 Pfund in Euro", "5 GBP in EUR"),
+        ("5 pounds in Euro", "5 GBP in EUR"),
+        ("5 Euro in pounds", "5 EUR in GBP"),
+        ("5 Schweizer Franken in Euro", "5 CHF in EUR"),
+        ("€5 to Swiss francs", "5 EUR to CHF"),
+        ("5 Dollar in Yen", "5 USD in JPY"),
+        ("¥ 5 to $", "5 JPY to USD"),
+        ("5 Canadian dollars to US dollars", "5 CAD to USD"),
+        ("5 Kanadische Dollar in US-Dollar", "5 CAD in USD"),
+        ("1/2 Euro + 10% in $", "1/2 EUR + 10% in USD"),
+        ("5 pounds in kg", "5 lb in kg"),
+        ("5 kg in pounds", "5 kg in lb"),
+    ] {
+        let expected = evaluate(canonical, &ctx);
+        assert!(matches!(expected, Outcome::Value(_)), "{canonical}");
+        assert_eq!(evaluate(input, &ctx), expected, "{input}");
+    }
+    for query in [
+        "Dollar",
+        "Euro Truck Simulator",
+        "Swiss Franc",
+        "Canadian Dollar",
+    ] {
+        assert_eq!(evaluate(query, &ctx), Outcome::NoMatch, "{query}");
+    }
+    assert!(RateTable::new("EUR", &[("Dollar", "1.25", "2026-03-10")]).is_err());
+    ctx.currency_enabled = false;
+    for input in ["5€ in $", "$5 to Euro", "5 Euro in Dollar"] {
+        assert_eq!(evaluate(input, &ctx), Outcome::NoMatch, "{input}");
+    }
+}

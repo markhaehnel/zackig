@@ -22,7 +22,7 @@ clipboard_locale = "system"
 precision = 10 # 1 to 100 significant digits for approximations
 
 [currency]
-enabled = false # Opt in to daily exchange rate downloads.
+enabled = true # Set to false to disable conversions and daily rate downloads.
 
 [applications]
 additional_paths = []

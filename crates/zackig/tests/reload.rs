@@ -51,6 +51,15 @@ impl SettingsBackend for Keys {
 }
 
 #[test]
+fn currency_defaults_on_and_respects_opt_out() {
+    for host in [Host::MacOS, Host::Windows] {
+        assert!(Config::parse("", host).unwrap().currency_enabled);
+        let disabled = Config::parse("[currency]\nenabled=false", host).unwrap();
+        assert!(!disabled.currency_enabled);
+    }
+}
+
+#[test]
 fn atomic_reload() {
     let dir = tempfile::tempdir().unwrap();
     let file = ConfigFile::create(dir.path()).unwrap();
@@ -62,7 +71,7 @@ fn atomic_reload() {
         (old.restore_timeout_seconds, old.history_size, old.precision),
         (30, 50, 10)
     );
-    assert!(!old.launch_at_login && !old.currency_enabled && !old.precise_window_control);
+    assert!(!old.launch_at_login && old.currency_enabled && !old.precise_window_control);
     assert_eq!(old.output_locale, "system");
     assert_eq!(old.clipboard_locale, "system");
     let keys = Keys::default();
