@@ -152,7 +152,7 @@ fn link_fixture(root: &Path, exe: &Path) {
         CoUninitialize();
     }
     let scan = Discovery::default();
-    let catalog = scan.scan_roots(&[links.clone()]).unwrap();
+    let catalog = scan.scan_roots(std::slice::from_ref(&links)).unwrap();
     assert_eq!(catalog.entries().count(), 1);
     assert!(catalog.entries().all(|e| e.name == "Allowed"));
     fs::remove_file(links.join("Allowed.lnk")).unwrap();

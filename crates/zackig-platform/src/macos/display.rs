@@ -16,13 +16,13 @@ fn focused(pid: i32) -> Option<CGRect> {
     let descriptions = create_description_from_array(ids)?;
     for item in descriptions.iter() {
         let number = |name| {
-            item.find(&CFString::new(name))?
+            item.find(CFString::new(name))?
                 .downcast::<CFNumber>()?
                 .to_i32()
         };
         if number("kCGWindowOwnerPID") == Some(pid) && number("kCGWindowLayer") == Some(0) {
             let bounds = item
-                .find(&CFString::new("kCGWindowBounds"))?
+                .find(CFString::new("kCGWindowBounds"))?
                 .downcast::<CFDictionary>()?;
             return CGRect::from_dict_representation(&bounds);
         }

@@ -15,8 +15,11 @@ use support::{FRONT, HIDDEN, Key::*, Probe, native};
 fn main() {
     support::driver(|| {
         if std::env::args().any(|arg| arg == "measure") {
-            assert!(!cfg!(debug_assertions), "Use --release");
-            measure();
+            if cfg!(debug_assertions) {
+                panic!("Use --release");
+            } else {
+                measure();
+            }
         }
     });
 }

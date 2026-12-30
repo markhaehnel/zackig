@@ -125,39 +125,6 @@ impl Instance {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn failed_portable_scan_preserves_installed_targets_and_discards_partial_reads() {
-        let mut installed = Registrations::default();
-        installed.package("native", "Installed");
-        let mut roots = PortableRoots::new(&["offline".into()]);
-        roots.refresh(&mut installed, |partial, _| {
-            partial.executable("Partial.exe".into(), "Partial");
-            Err(ScanError)
-        });
-        assert_eq!(roots.unavailable(), 1);
-        assert_eq!(installed.entries.len(), 1);
-        assert!(
-            matches!(&installed.entries[&AppId("package:native".into())].1,
-            Target::Package(id) if id == "native")
-        );
-    }
-
-    #[test]
-    fn obsolete_target_cannot_consume_replacement() {
-        let targets = Targets::new();
-        let a = targets.capture(1);
-        let b = targets.capture(2);
-        assert!(targets.lookup(a).is_none());
-        assert_eq!(targets.lookup(b), Some(2));
-        assert!(targets.take(a).is_none());
-        assert_eq!(targets.take(b), Some(2));
-        assert!(targets.take(b).is_none());
-    }
-}
-
 #[cfg(target_os = "macos")]
 pub use macos::resident::{ShortcutManager, open_config, owns_login, set_login};
 #[cfg(windows)]
@@ -411,4 +378,37 @@ fn visit(
         pending.extend(children.into_iter().rev());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn failed_portable_scan_preserves_installed_targets_and_discards_partial_reads() {
+        let mut installed = Registrations::default();
+        installed.package("native", "Installed");
+        let mut roots = PortableRoots::new(&["offline".into()]);
+        roots.refresh(&mut installed, |partial, _| {
+            partial.executable("Partial.exe".into(), "Partial");
+            Err(ScanError)
+        });
+        assert_eq!(roots.unavailable(), 1);
+        assert_eq!(installed.entries.len(), 1);
+        assert!(
+            matches!(&installed.entries[&AppId("package:native".into())].1,
+            Target::Package(id) if id == "native")
+        );
+    }
+
+    #[test]
+    fn obsolete_target_cannot_consume_replacement() {
+        let targets = Targets::new();
+        let a = targets.capture(1);
+        let b = targets.capture(2);
+        assert!(targets.lookup(a).is_none());
+        assert_eq!(targets.lookup(b), Some(2));
+        assert!(targets.take(a).is_none());
+        assert_eq!(targets.take(b), Some(2));
+        assert!(targets.take(b).is_none());
+    }
 }

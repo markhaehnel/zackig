@@ -929,7 +929,13 @@ pub mod native {
             panic!("Expected one native glass view behind the launcher");
         };
         // SAFETY: Both are immutable AppKit appearance names.
-        let expected = unsafe { if dark { NSAppearanceNameDarkAqua } else { NSAppearanceNameAqua } };
+        let expected = unsafe {
+            if dark {
+                NSAppearanceNameDarkAqua
+            } else {
+                NSAppearanceNameAqua
+            }
+        };
         assert_eq!(&*glass.effectiveAppearance().name(), expected);
         assert_eq!(glass.cornerRadius(), 26.);
         assert_eq!(
@@ -945,7 +951,10 @@ pub mod native {
             if host.isFlipped() {
                 assert_eq!(frame.origin.y, bounds.origin.y);
             } else {
-                assert_eq!(frame.origin.y + frame.size.height, bounds.origin.y + bounds.size.height);
+                assert_eq!(
+                    frame.origin.y + frame.size.height,
+                    bounds.origin.y + bounds.size.height
+                );
             }
         }
     }

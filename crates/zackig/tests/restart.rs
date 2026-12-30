@@ -90,7 +90,10 @@ fn private_restart() {
         assert_eq!(restarted.rank("vs", 4)[0], studio);
         config.exclude.push("Visual Studio".into());
         restarted.configure(&config);
-        assert_eq!(restarted.rank("vs", 4), [code.clone()]);
+        assert_eq!(
+            restarted.rank("vs", 4).as_slice(),
+            std::slice::from_ref(&code)
+        );
         config.exclude.clear();
         restarted.configure(&config);
         restarted.record("vs", Ok(receipt(&code)), 4).unwrap();
@@ -167,12 +170,15 @@ fn disposable_profile() {
             discovery.dispatch(&studio, AppAction::Open, false, |_| true),
             Err(ActionError::Unavailable)
         );
-        assert!(cache.preview(&[data.clone()]).is_none());
+        assert!(cache.preview(std::slice::from_ref(&data)).is_none());
         index.publish(2, catalog.clone());
         let file = zackig::ConfigFile::create(profile.path()).unwrap();
         fs::write(file.path(), "[applications]\nexclude = ['Visual Studio']").unwrap();
         index.search.configure(&file.read().unwrap());
-        assert_eq!(index.search.rank("vs", 1), [code.clone()]);
+        assert_eq!(
+            index.search.rank("vs", 1).as_slice(),
+            std::slice::from_ref(&code)
+        );
         fs::write(file.path(), "").unwrap();
         index.search.configure(&file.read().unwrap());
         choose(&mut index, &code);
@@ -240,7 +246,10 @@ fn damaged_app_id(replacement: u8) {
             can_reveal: true,
         }]),
     );
-    assert_eq!(index.search.rank("vs", 2), [id.clone()]);
+    assert_eq!(
+        index.search.rank("vs", 2).as_slice(),
+        std::slice::from_ref(&id)
+    );
     let request = AppRequest::new(&index.search, &id, AppAction::Open).unwrap();
     let result = request.dispatch(|_, _| Ok(receipt));
     index.record("vs", result, 2).unwrap();

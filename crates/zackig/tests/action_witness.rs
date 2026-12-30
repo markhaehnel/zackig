@@ -138,7 +138,10 @@ fn cold_restart(root: PathBuf) {
     cache.save(&roots, &scanned);
     restarted.publish(1, scanned);
     assert_eq!(restarted.search.learning().favorite("zack"), Some(&id));
-    assert_eq!(restarted.search.rank("zack", 3), [id.clone()]);
+    assert_eq!(
+        restarted.search.rank("zack", 3).as_slice(),
+        std::slice::from_ref(&id)
+    );
     let mut excluded = zackig_core::Config::default();
     excluded.exclude.push(id.0);
     restarted.search.configure(&excluded);
