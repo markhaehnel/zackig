@@ -42,4 +42,4 @@ The [release workflow](.github/workflows/release.yml) builds both platforms when
 
 Copyright © 2026 Mark Hähnel. Zackig is licensed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`).
 
-Choose **Licenses** in the launcher, menu bar, or tray to read the license and third-party notices offline.
+Choose **Licenses** in the menu bar or tray to read the license and third-party notices offline.

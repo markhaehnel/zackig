@@ -1,9 +1,8 @@
 use crate::{licenses::Licenses, panel_style::PanelStyle, worker::Worker};
 use gpui_kit::{
     Entity, ScrollHandle, Window,
-    component::button::{Button, ButtonVariants},
     component::input::{Input, InputEditsEvent, InputState},
-    component::{ActiveTheme, Icon, Sizable, Theme, ThemeMode},
+    component::{ActiveTheme, Icon, Theme, ThemeMode},
     div,
     prelude::*,
     px,
@@ -710,9 +709,6 @@ impl Render for Panel {
                         {
                             panel.open_config(cx)
                         }
-                        "l" if mods.shift && modifiers(mods).is_some_and(|m| m.primary) => {
-                            panel.open_licenses(window, cx)
-                        }
                         "q" if (cfg!(target_os = "macos") && mods.platform)
                             || (cfg!(windows) && mods.control) =>
                         {
@@ -767,16 +763,6 @@ impl Render for Panel {
                                         .text_size(px(24.))
                                         .text_color(style.text),
                                 ),
-                            )
-                            .child(
-                                Button::new("open-licenses")
-                                    .small()
-                                    .ghost()
-                                    .label("Licenses")
-                                    .tab_stop(false)
-                                    .on_click(cx.listener(|panel, _, window, cx| {
-                                        panel.open_licenses(window, cx)
-                                    })),
                             );
                         #[cfg(target_os = "macos")]
                         let query = query.child(style.keycap("esc"));
@@ -846,10 +832,8 @@ mod tests {
         });
         let panel = panel.unwrap();
         cx.simulate_input("1 + 2");
-        cx.simulate_keystrokes(if cfg!(windows) {
-            "ctrl-shift-l"
-        } else {
-            "cmd-shift-l"
+        cx.update(|window, cx| {
+            panel.update(cx, |panel, cx| panel.open_licenses(window, cx));
         });
         cx.run_until_parked();
         panel.read_with(cx, |panel, _| assert!(panel.licenses.is_some()));
