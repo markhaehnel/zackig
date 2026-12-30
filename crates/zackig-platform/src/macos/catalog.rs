@@ -248,9 +248,17 @@ fn register(apps: &mut Registrations, path: &Path, volumes: &Volumes) -> Option<
     ) {
         return None;
     }
+    // Some bundles abbreviate the Finder name to its last word (e.g. Code).
+    // Keep the full name searchable when it also contains the display name.
+    let stem = path.file_stem()?.to_str()?;
     let name = string("CFBundleDisplayName")
         .filter(|s| !s.is_empty())
-        .unwrap_or(path.file_stem()?.to_str()?);
+        .filter(|s| {
+            !stem
+                .strip_suffix(*s)
+                .is_some_and(|prefix| prefix.ends_with(' '))
+        })
+        .unwrap_or(stem);
     apps.bundle(path.clone(), name, string("CFBundleIdentifier"));
     Some(())
 }
@@ -297,6 +305,31 @@ pub fn icon(target: Target) -> Option<IconBytes> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundle_with_short_display_name_is_searchable_by_finder_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let bundle = temp.path().join("Visual Studio Code.app");
+        let contents = bundle.join("Contents");
+        fs::create_dir_all(contents.join("MacOS")).unwrap();
+        let exe = contents.join("MacOS/Code");
+        fs::write(&exe, 0xfeedfacfu32.to_be_bytes()).unwrap();
+        fs::set_permissions(exe, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            contents.join("Info.plist"),
+            r#"<?xml version="1.0"?>
+            <plist version="1.0"><dict>
+            <key>CFBundleExecutable</key><string>Code</string>
+            <key>CFBundleDisplayName</key><string>Code</string>
+            </dict></plist>"#,
+        )
+        .unwrap();
+        let mut apps = Registrations::default();
+        register(&mut apps, &bundle, &Volumes(vec![])).unwrap();
+        let search = zackig_core::Search::new(apps.catalog(), &Default::default());
+        assert_eq!(search.rank("Visual Studi", 0).len(), 1);
+        assert_eq!(search.rank("Code", 0), search.rank("Visual Studi", 0));
+    }
 
     #[test]
     fn case_variant_mount_is_rejected() {

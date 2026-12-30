@@ -6,7 +6,6 @@ use std::{
 
 pub fn open_config(path: &Path) -> io::Result<()> {
     Command::new("/usr/bin/open")
-        .arg("-e")
         .arg(path)
         .status()?
         .success()
