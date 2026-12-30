@@ -1,5 +1,8 @@
-pub const FIELD_HEIGHT: f64 = 72.;
-pub const ROW_HEIGHT: f64 = 44.;
+pub const PANEL_WIDTH: f64 = 600.;
+pub const FIELD_HEIGHT: f64 = 64.;
+pub const ROW_HEIGHT: f64 = 52.;
+pub const RESULT_PADDING: f64 = 7.;
+const RESULT_CHROME: f64 = RESULT_PADDING * 2. + 1.; // Padding and divider.
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Display {
@@ -56,19 +59,28 @@ pub struct Rect {
 }
 
 pub fn layout(area: WorkArea, count: usize) -> Rect {
-    let width = area.width.min(600.);
+    let width = area.width.min(PANEL_WIDTH);
     let field = area.height.min(FIELD_HEIGHT);
-    let capacity = ((area.height - field) / ROW_HEIGHT).floor().min(8.) as usize;
+    let capacity = ((area.height - field - RESULT_CHROME) / ROW_HEIGHT)
+        .floor()
+        .clamp(0., 8.) as usize;
+    let list_height = |rows| {
+        if rows == 0 {
+            0.
+        } else {
+            RESULT_CHROME + rows as f64 * ROW_HEIGHT
+        }
+    };
     // Reserve room for a full list before anchoring even an empty field.
     let inset = (area.height / 3.)
-        .min(area.height - field - capacity as f64 * ROW_HEIGHT)
+        .min(area.height - field - list_height(capacity))
         .max(0.);
     let visible_rows = capacity.min(count);
     Rect {
         left: area.left + (area.width - width) / 2.,
         top: area.top + inset,
         width,
-        height: field + visible_rows as f64 * ROW_HEIGHT,
+        height: field + list_height(visible_rows),
         visible_rows,
     }
 }
@@ -83,10 +95,10 @@ mod tests {
         let empty = layout(area, 0);
         let full = layout(area, 12);
         assert_eq!(layout(area, 0).top, layout(area, 12).top);
-        assert_eq!((empty.left, empty.top), (-940., 140.));
-        assert_eq!((empty.width, empty.height), (600., 72.));
+        assert_eq!((empty.left, empty.top), (-940., 125.));
+        assert_eq!((empty.width, empty.height), (PANEL_WIDTH, FIELD_HEIGHT));
         assert_eq!(full.visible_rows, 8);
-        assert_eq!(full.height, empty.height + 8. * ROW_HEIGHT);
+        assert_eq!(full.height, empty.height + RESULT_CHROME + 8. * ROW_HEIGHT);
         assert_eq!(full, layout(area, usize::MAX));
         for height in 1..650 {
             let small = WorkArea::from_physical(-250., 0., 250., height as f64, 1.);

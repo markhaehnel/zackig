@@ -86,7 +86,10 @@ fn capture(stage: &mut &'static str, edits: &mut Vec<f64>, shows: &mut Vec<f64>)
     let first_edit_ms = Some(elapsed(start));
     let first = panel.snapshot();
     assert!(
-        first.key && first.foreground == pid && first.selected == Some(0) && first.result == "app"
+        first.key
+            && first.foreground == panel.expected_panel_foreground(&witness)
+            && first.selected == Some(0)
+            && first.result == "app"
     );
     native::key(pid, Backspace);
     assert_eq!(panel.reply(), "edit 2");

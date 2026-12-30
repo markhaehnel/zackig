@@ -5,8 +5,8 @@ use crate::{
 use global_hotkey::HotKeyState;
 use gpui_kit::component::ThemeMode;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, Bounds, Context, Entity, Subscription, Task, Window,
-    WindowBounds, WindowOptions, px, size,
+    AnyWindowHandle, App, AppContext, Bounds, Context, Entity, Styled, Subscription, Task, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowOptions, base::Root, px, rgba, size,
 };
 use std::{
     io,
@@ -50,13 +50,20 @@ fn open(
 ) -> Task<gpui_kit::Result<(AnyWindowHandle, Entity<Panel>)>> {
     #[cfg(target_os = "macos")]
     cx.set_activation_policy(gpui_kit::ActivationPolicy::Accessory);
-    let bounds = Bounds::centered(None, size(px(600.), px(72.)), cx);
+    let bounds = Bounds::centered(
+        None,
+        size(
+            px(zackig_core::PANEL_WIDTH as f32),
+            px(zackig_core::FIELD_HEIGHT as f32),
+        ),
+        cx,
+    );
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: None,
+        window_background: WindowBackgroundAppearance::Transparent,
         is_movable: false,
         is_minimizable: false,
-        #[cfg(windows)]
         kind: gpui_kit::WindowKind::PopUp,
         is_resizable: false,
         show: false,
@@ -76,8 +83,17 @@ fn open(
             panel
         })
     });
-    cx.spawn(async move |_| {
+    cx.spawn(async move |cx| {
         let result = opened.await?;
+        cx.update(|cx| {
+            result.0.update(cx, |_, window, cx| {
+                Root::update(window, cx, |root, _, cx| {
+                    // The launcher paints its own rounded surface over the clear window.
+                    root.style().background = Some(rgba(0).into());
+                    cx.notify();
+                });
+            })
+        })?;
         installed.recv().await?;
         Ok(result)
     })
@@ -117,6 +133,40 @@ fn tray(tx: async_channel::Sender<String>) -> gpui_kit::Result<tray_icon::TrayIc
     Ok(builder.build()?)
 }
 
+#[cfg(target_os = "macos")]
+struct Reveal {
+    from: f64,
+    height: f64,
+    target: f64,
+    start: Instant,
+}
+
+#[cfg(target_os = "macos")]
+impl Reveal {
+    fn new(height: f64, start: Instant) -> Self {
+        Self {
+            from: height,
+            height,
+            target: height,
+            start,
+        }
+    }
+
+    fn advance(&mut self, target: f64, now: Instant, reduce: bool) {
+        if self.target != target {
+            self.from = self.height;
+            self.target = target;
+            self.start = now;
+        }
+        let t = now.duration_since(self.start).as_secs_f64() / 0.145;
+        self.height = if reduce || t >= 1. {
+            target
+        } else {
+            (self.from + (target - self.from) * (1. - (1. - t).powi(3))).round()
+        };
+    }
+}
+
 pub(crate) struct Lifecycle {
     #[cfg(windows)]
     _foreground: zackig_platform::ForegroundTracker,
@@ -124,6 +174,8 @@ pub(crate) struct Lifecycle {
     start: Instant,
     pub(crate) desktop: NativeDesktop,
     area: Option<zackig_core::WorkArea>,
+    #[cfg(target_os = "macos")]
+    reveal: Option<Reveal>,
     binding: Option<Shortcut>,
     reloads: std::rc::Rc<Reloads<NativeSettings>>,
     watch_task: Task<()>,
@@ -301,12 +353,19 @@ impl Panel {
                     event == ConfigEvent::WatchError || pending == Ok(ConfigEvent::WatchError);
             }
         });
+        let desktop = NativeDesktop::new(window).expect("Expected a native GPUI window");
+        #[cfg(target_os = "macos")]
+        let desktop = {
+            let mut desktop = desktop;
+            desktop.install_glass(f64::from(crate::panel_style::GLASS_RADIUS));
+            desktop
+        };
         self.lifecycle = Some(Lifecycle {
             #[cfg(windows)]
             _foreground: zackig_platform::ForegroundTracker::install(),
             expiry: None,
             start: Instant::now(),
-            desktop: NativeDesktop::new(window).expect("Expected a native GPUI window"),
+            desktop,
             binding: None,
             reloads,
             watch_task,
@@ -317,8 +376,37 @@ impl Panel {
             _tray: tray,
             _watch: watch,
             area: None,
+            #[cfg(target_os = "macos")]
+            reveal: None,
             activation: None,
         });
+        // AppKit resizes synchronously while GPUI may already be updating
+        // this window. Reconcile a missed callback before the next layout.
+        #[cfg(target_os = "macos")]
+        cx.observe_in(&cx.entity(), window, |panel, _, window, cx| {
+            let Some(life) = &mut panel.lifecycle else {
+                return;
+            };
+            let Some(area) = life.area else { return };
+            let Some(reveal) = &mut life.reveal else {
+                return;
+            };
+            let rect = zackig_core::layout(area, panel.router.rows().len());
+            if reveal.target != rect.height || reveal.height != reveal.target {
+                let reduce = cx.reduce_motion() || life.desktop.reduce_motion();
+                reveal.advance(rect.height, Instant::now(), reduce);
+                // Grow the backing window once before revealing rows. Keep it
+                // until the closing animation finishes, then trim it once.
+                let native = f64::from(f32::from(window.viewport_size().height));
+                if rect.height > native || (rect.height < native && reveal.height == rect.height) {
+                    life.desktop.place(rect, area.scale);
+                }
+            }
+            if window.viewport_size() != window.bounds().size {
+                window.bounds_changed(cx);
+            }
+        })
+        .detach();
         cx.on_app_quit(|panel, _| {
             panel.index.shutdown();
             if let Some(life) = panel.lifecycle.take() {
@@ -450,8 +538,6 @@ impl Panel {
         let Some(life) = &self.lifecycle else { return };
         let target = life.capture(&self.session);
         self.dispatch(Event::Open(target), window, cx);
-        #[cfg(target_os = "macos")]
-        cx.activate(true);
     }
 
     pub(crate) fn dispatch(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
@@ -513,6 +599,14 @@ impl Panel {
                         self.dispatch(Event::Failed(Failure::Show(id)), window, cx);
                         break;
                     }
+                    #[cfg(target_os = "macos")]
+                    {
+                        let height =
+                            zackig_core::layout(life.area.unwrap(), self.router.rows().len())
+                                .height;
+                        life.reveal = Some(Reveal::new(height, Instant::now()));
+                        life.desktop.layout_glass(height);
+                    }
                     self.input.update(cx, |field, cx| field.focus(window, cx));
                     life.activation =
                         Some(cx.observe_window_activation(window, move |panel, w, cx| {
@@ -545,6 +639,19 @@ impl Panel {
 }
 
 impl Panel {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn reveal_surface(&self, window: &Window) -> Option<(gpui_kit::Pixels, bool)> {
+        let life = self.lifecycle.as_ref()?;
+        life.area?;
+        let reveal = life.reveal.as_ref()?;
+        if reveal.height != reveal.target {
+            window.request_animation_frame();
+        }
+        let glass = life.desktop.layout_glass(reveal.height);
+        Some((px(reveal.height as f32), glass))
+    }
+
+    #[cfg(windows)]
     pub(crate) fn resize_results(&self) {
         if let Some(life) = &self.lifecycle
             && life.area.is_some()
@@ -607,6 +714,27 @@ fn finish_hide(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reveal_reverses_from_visible_height_and_respects_reduced_motion() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut reveal = Reveal::new(64., start);
+        reveal.advance(495., start, false);
+        assert_eq!(reveal.height, 64.);
+        reveal.advance(495., at(50), false);
+        let partial = reveal.height;
+        assert!(partial > 64. && partial < 495.);
+        reveal.advance(64., at(55), false);
+        assert_eq!(reveal.height, partial);
+        reveal.advance(64., at(90), false);
+        assert!(reveal.height > 64. && reveal.height < partial);
+        reveal.advance(64., at(210), false);
+        assert_eq!(reveal.height, 64.);
+        reveal.advance(131., at(220), true);
+        assert_eq!(reveal.height, 131.);
+    }
 
     #[test]
     fn shortcut_press_before_delayed_release() {

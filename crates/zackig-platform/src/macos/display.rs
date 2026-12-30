@@ -80,10 +80,13 @@ pub(super) fn resolve(
 
 impl NativeDesktop {
     pub fn place(&self, rect: Rect, _scale: f64) -> bool {
-        if self.window.styleMask() != objc2_app_kit::NSWindowStyleMask::Borderless {
+        let style = self.window.styleMask();
+        // Borderless is zero. Keep the nonactivating style set when GPUI
+        // created the panel so AppKit can give it keyboard focus.
+        let borderless = style & objc2_app_kit::NSWindowStyleMask::NonactivatingPanel;
+        if style != borderless {
             let responder = self.window.firstResponder();
-            self.window
-                .setStyleMask(objc2_app_kit::NSWindowStyleMask::Borderless);
+            self.window.setStyleMask(borderless);
             self.window
                 .setAnimationBehavior(objc2_app_kit::NSWindowAnimationBehavior::None);
             self.window.makeFirstResponder(responder.as_deref());

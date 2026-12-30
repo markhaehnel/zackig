@@ -1,4 +1,7 @@
+#[cfg(windows)]
+mod classic;
 mod panel;
+mod panel_style;
 
 pub use panel::Panel;
 mod lifecycle;

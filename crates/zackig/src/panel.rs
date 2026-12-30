@@ -1,8 +1,8 @@
-use crate::worker::Worker;
+use crate::{panel_style::PanelStyle, worker::Worker};
 use gpui_kit::{
     Entity, ScrollHandle, Window,
     component::input::{Input, InputEditsEvent, InputState},
-    component::{ActiveTheme, Theme, ThemeMode},
+    component::{ActiveTheme, Icon, Theme, ThemeMode},
     div,
     prelude::*,
     px,
@@ -20,7 +20,7 @@ use std::{
 };
 use zackig_core::{
     ActionError, Activation, AppRequest, Catalog, Config, Direction, Display, FIELD_HEIGHT,
-    Modifiers, QueryId, Router, Row, Session, action, direct_index,
+    Modifiers, QueryId, RESULT_PADDING, Router, Row, Session, action, direct_index,
 };
 
 fn locales(config: &Config) -> (String, String) {
@@ -117,10 +117,10 @@ impl Panel {
         })
         .detach();
         input.update(cx, |field, cx| field.focus(window, cx));
-        Theme::sync_system_appearance(Some(window), cx);
+        Self::apply_appearance(None, window, cx);
         cx.observe_window_appearance(window, |panel, window, cx| {
             if panel.theme.is_none() {
-                Theme::sync_system_appearance(Some(window), cx);
+                Self::apply_appearance(None, window, cx);
             }
         })
         .detach();
@@ -178,10 +178,22 @@ impl Panel {
         self.refresh_catalog(reevaluate || rates_changed);
         cx.notify();
         self.theme = theme;
+        Self::apply_appearance(theme, window, cx);
+        #[cfg(target_os = "macos")]
+        if let Some(life) = &self.lifecycle {
+            life.desktop.set_glass_appearance(config.theme);
+        }
+    }
+
+    fn apply_appearance(theme: Option<ThemeMode>, window: &mut Window, cx: &mut Context<Self>) {
         match theme {
             Some(mode) => Theme::change(mode, Some(window), cx),
             None => Theme::sync_system_appearance(Some(window), cx),
         }
+        Theme::update(cx, |theme| {
+            theme.colors.caret =
+                gpui_kit::rgb(if theme.is_dark() { 0x80afff } else { 0x2658ac }).into();
+        });
     }
 
     pub fn set_catalog(&mut self, catalog: Catalog, cx: &mut Context<Self>) {
@@ -226,12 +238,13 @@ impl Panel {
         self.update_layout(old);
     }
 
-    fn update_layout(&mut self, old: usize) {
+    fn update_layout(&mut self, _old: usize) {
         self.row_generation += 1;
         if let Some(i) = self.selected {
             self.scroll.scroll_to_item(i);
         }
-        if old != self.router.rows().len() {
+        #[cfg(windows)]
+        if _old != self.router.rows().len() {
             self.resize_results();
         }
     }
@@ -553,7 +566,18 @@ impl Render for Panel {
         let hint = modifiers(&window.modifiers());
         let rendered = self.router.current();
         let rendered_generation = self.row_generation;
-        div()
+        let surface = div().size_full();
+        #[cfg(target_os = "macos")]
+        let (surface, style, radius) = {
+            let reveal = self.reveal_surface(window);
+            let style =
+                PanelStyle::glass(cx.theme().is_dark(), reveal.is_some_and(|(_, glass)| glass));
+            let surface = surface.when_some(reveal, |view, (height, _)| view.h(height));
+            (surface, style, crate::panel_style::GLASS_RADIUS)
+        };
+        #[cfg(windows)]
+        let (style, radius) = (PanelStyle::classic(cx.theme().is_dark()), 15.);
+        surface
             .key_context("Zackig")
             .on_modifiers_changed(cx.listener(|_, _, _, cx| cx.notify()))
             .capture_key_down(cx.listener(
@@ -641,20 +665,23 @@ impl Render for Panel {
                     cx.stop_propagation();
                 },
             ))
-            .size_full()
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .px(px(12.))
+            .rounded(px(radius))
+            .border_1()
+            .border_color(style.border)
+            .bg(style.fill)
+            .text_color(style.text)
             .child(
                 div()
-                    .h(px(FIELD_HEIGHT as f32))
+                    .h(px(FIELD_HEIGHT as f32 - 2.))
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .justify_center()
+                    .pl(px(if cfg!(target_os = "macos") { 21. } else { 17. }))
+                    .pr(px(17.))
                     .when_some(self.config_error(), |view, error| {
                         let shortcut = if cfg!(windows) { "Ctrl+," } else { "Cmd+," };
                         view.child(div().text_sm().child(format!(
@@ -669,28 +696,62 @@ impl Render for Panel {
                     .when_some(self.monitoring_warning(), |view, warning| {
                         view.child(div().text_sm().child(warning))
                     })
-                    .child(Input::new(&self.input)),
+                    .child({
+                        let query = div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .child(
+                                Icon::default()
+                                    .path("icons/search.svg")
+                                    .size(px(22.))
+                                    .text_color(style.text.opacity(0.65)),
+                            )
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&self.input)
+                                        .appearance(false)
+                                        .px_0()
+                                        .py_0()
+                                        .text_size(px(24.))
+                                        .text_color(style.text),
+                                ),
+                            );
+                        #[cfg(target_os = "macos")]
+                        let query = query.child(style.keycap("esc"));
+                        query
+                    }),
             )
             .when(!self.router.rows().is_empty(), |view| {
                 view.child(
                     div()
-                        .id("results")
                         .flex_1()
                         .min_h_0()
                         .flex()
                         .flex_col()
-                        .overflow_y_scroll()
-                        .track_scroll(&self.scroll)
-                        .children(self.router.rows().iter().enumerate().map(|(i, row)| {
-                            crate::result_row::render(
-                                row,
-                                self.formats.as_ref(),
-                                hint,
-                                Some(i) == self.selected,
-                                row.app().and_then(|app| self.index.icon(&app.id)),
-                                cx,
-                            )
-                        })),
+                        .border_t_1()
+                        .border_color(style.divider)
+                        .p(px(RESULT_PADDING as f32))
+                        .child(
+                            div()
+                                .id("results")
+                                .flex_1()
+                                .min_h_0()
+                                .flex()
+                                .flex_col()
+                                .overflow_y_scroll()
+                                .track_scroll(&self.scroll)
+                                .children(self.router.rows().iter().enumerate().map(|(i, row)| {
+                                    crate::result_row::render(
+                                        row,
+                                        self.formats.as_ref(),
+                                        hint,
+                                        Some(i) == self.selected,
+                                        row.app().and_then(|app| self.index.icon(&app.id)),
+                                        &style,
+                                    )
+                                })),
+                        ),
                 )
             })
     }

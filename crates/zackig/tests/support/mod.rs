@@ -169,6 +169,21 @@ fn child() {
                             let pid=native::front_pid();
                             println!("snapshot {pid} {key} {index} {kind}");
                         }
+                        #[cfg(target_os = "macos")]
+                        "main-window" if !resident => println!("main-window {}", native::is_main(window)),
+                        #[cfg(target_os = "macos")]
+                        command if command.starts_with("system-key ") => {
+                            let (_, args) = command.split_once(' ').unwrap();
+                            let (witness, key) = args.split_once(' ').unwrap();
+                            assert_eq!(native::front_pid(), witness.parse::<u32>().unwrap());
+                            assert!(desktop.key());
+                            native::system_key(match key {
+                                "first" if resident => V,
+                                "escape" if resident => Escape,
+                                "returned" if !resident => I,
+                                _ => panic!("Unexpected system key"),
+                            });
+                        }
                         "disposable" if resident => {
                             assert!(desktop.key());
                             let discovery=panel.read(cx).discovery().unwrap();
@@ -217,7 +232,11 @@ fn child() {
                             if !desktop.visible() || !field.is_composing(){
                                 assert!(field.value().as_ref()==panel.read(cx).query(),"session and editor diverged");
                             }
-                            let key=desktop.key() && native::front_pid()==std::process::id();
+                            let key=desktop.key();
+                            #[cfg(target_os = "macos")]
+                            let key=key && (resident || native::front_pid()==std::process::id());
+                            #[cfg(windows)]
+                            let key=key && native::front_pid()==std::process::id();
                             // A foreground transition can precede the last key-up
                             // in the global shortcut batch. Never post an edit into
                             // an input queue still translating the shortcut.
@@ -260,9 +279,17 @@ fn child() {
                             let panel=panel.read(cx);
                             println!("settings {:?} {:?} {} {}",cx.theme().mode,panel.display(),panel.shortcut_registered(),panel.config_error().map_or(0,|e|e.line));
                         }
+                        #[cfg(target_os = "macos")]
+                        "single-row" if resident => {
+                            native::check_size(window, 131);
+                            println!("single-row");
+                        }
                         "geometry" if resident => {
-                            native::check_size(window, if panel.read(cx).query().is_empty() {72} else {424});
                             let area = desktop.work_area(zackig_core::Display::Primary, None);
+                            let rows = if panel.read(cx).query().is_empty() {0} else {8};
+                            native::check_size(window, zackig_core::layout(area, rows).height as i32);
+                            #[cfg(target_os = "macos")]
+                            native::check_glass(window, cx.theme().is_dark());
                             println!("sized {} {}", cx.displays().len(), area.scale);
                         }
                         "activate" if !resident => { cx.activate(true); window.activate_window(); }
@@ -273,6 +300,9 @@ fn child() {
                         "click" if !resident => native::click(window),
                         "toggle" => {
                             assert!(desktop.key());
+                            #[cfg(target_os = "macos")]
+                            native::toggle(native::front_pid());
+                            #[cfg(windows)]
                             native::toggle(std::process::id());
                             println!("toggled");
                         }
@@ -369,7 +399,9 @@ impl Probe {
         let start = Instant::now();
         loop {
             let state = self.snapshot();
-            assert!(state.key && state.foreground == self.child.id());
+            assert!(state.key);
+            #[cfg(windows)]
+            assert_eq!(state.foreground, self.child.id());
             if state.selected == Some(0) && state.result == kind {
                 break;
             }
@@ -385,6 +417,20 @@ impl Probe {
     pub fn frame(&mut self) {
         self.send("frame");
         assert_eq!(self.reply(), "frame");
+    }
+
+    pub fn expected_panel_foreground(&self, witness: &Probe) -> u32 {
+        if cfg!(target_os = "macos") {
+            witness.child.id()
+        } else {
+            self.child.id()
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn assert_main_window(&mut self) {
+        self.send("main-window");
+        assert_eq!(self.reply(), "main-window true");
     }
 
     fn settings(&mut self, expected: &str) {
@@ -414,6 +460,7 @@ impl Probe {
         self.send(&format!("grant {pid}"));
         assert_eq!(self.reply(), "granted");
     }
+    #[track_caller]
     pub fn toggle(&mut self) {
         self.expect(FRONT);
         self.send("toggle");
@@ -469,6 +516,11 @@ pub fn calculator(panel: &mut Probe, witness: &mut Probe) {
         panel.await_row("calculation");
     };
     paste(panel, "third");
+    #[cfg(target_os = "macos")]
+    {
+        panel.send("single-row");
+        assert_eq!(panel.reply(), "single-row");
+    }
     native::key(pid, Tab);
     panel.expect("status true true rounded-end");
     native::key(pid, Escape);
@@ -569,6 +621,8 @@ pub fn exercise(
     let mut a = Probe::ready("a", dir);
     a.send("activate");
     a.expect(FRONT);
+    #[cfg(target_os = "macos")]
+    a.assert_main_window();
     panel.expect(HIDDEN);
     #[cfg(windows)]
     a.grant(pid);
@@ -582,10 +636,15 @@ pub fn exercise(
         b.quit(0);
         return None;
     }
+    #[cfg(target_os = "macos")]
+    panel.send(&format!("system-key {} first", a.child.id()));
+    #[cfg(windows)]
     native::key(pid, V);
     panel.expect("status true true first");
     let first_edit = panel.snapshot();
-    assert_eq!(first_edit.foreground, pid);
+    assert_eq!(first_edit.foreground, panel.expected_panel_foreground(&a));
+    #[cfg(target_os = "macos")]
+    a.assert_main_window();
     panel.frame();
     native::key(pid, Down);
     let start = Instant::now();
@@ -601,9 +660,19 @@ pub fn exercise(
         thread::sleep(Duration::from_millis(15));
     }
     panel.check_size();
+    #[cfg(target_os = "macos")]
+    panel.send(&format!("system-key {} escape", a.child.id()));
+    #[cfg(windows)]
     native::key(pid, Escape);
     panel.expect(HIDDEN);
     a.expect(FRONT);
+    #[cfg(target_os = "macos")]
+    a.assert_main_window();
+    #[cfg(target_os = "macos")]
+    {
+        a.send(&format!("system-key {} returned", a.child.id()));
+        a.expect("status true true replaced");
+    }
     let after_escape = a.snapshot();
     // All subsequent Windows activations must work without the test grant.
     a.toggle();
@@ -737,7 +806,10 @@ pub fn exercise(
 pub mod native {
     use core_graphics::{display::CGDisplay, event::*, event_source::*, geometry::CGPoint};
     use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSView, NSWindow, NSWorkspace};
+    use objc2_app_kit::{
+        NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
+        NSGlassEffectView, NSView, NSWindow, NSWorkspace,
+    };
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     pub fn resources() {
@@ -797,6 +869,14 @@ pub mod native {
     pub fn key(pid: u32, key: super::Key) {
         // The driver has no AppKit loop and NSWorkspace there can be stale.
         // Status checks run in the target. Posting is strictly PID-addressed.
+        post_key(key, |event| event.post_to_pid(pid as i32));
+    }
+
+    pub fn system_key(key: super::Key) {
+        post_key(key, |event| event.post(CGEventTapLocation::HID));
+    }
+
+    fn post_key(key: super::Key, post: impl Fn(CGEvent)) {
         for down in [true, false] {
             let event = CGEvent::new_keyboard_event(
                 source(),
@@ -818,14 +898,56 @@ pub mod native {
             )
             .unwrap();
             event.set_flags(CGEventFlags::empty());
-            event.post_to_pid(pid as i32);
+            post(event);
         }
     }
 
     pub fn check_size(window: &gpui_kit::Window, height: i32) {
         let w = witness(window);
-        let size = w.contentView().unwrap().bounds().size;
+        let content = w.contentView().unwrap();
+        // A drawable arriving a frame before its resize must stay at 1:1 scale.
+        assert_eq!(
+            render_view(window).layerContentsPlacement(),
+            objc2_app_kit::NSViewLayerContentsPlacement::TopLeft
+        );
+        let size = content.bounds().size;
         assert_eq!((size.width, size.height), (600., height as f64));
+        assert_eq!(window.viewport_size().height, gpui_kit::px(height as f32));
+    }
+
+    pub fn check_glass(window: &gpui_kit::Window, dark: bool) {
+        if !objc2::available!(macos = 26.0) {
+            return;
+        }
+        let host = witness(window).contentView().unwrap();
+        let glass = host
+            .subviews()
+            .iter()
+            .filter_map(|view| view.downcast::<NSGlassEffectView>().ok())
+            .collect::<Vec<_>>();
+        let [glass] = glass.as_slice() else {
+            panic!("Expected one native glass view behind the launcher");
+        };
+        // SAFETY: Both are immutable AppKit appearance names.
+        let expected = unsafe { if dark { NSAppearanceNameDarkAqua } else { NSAppearanceNameAqua } };
+        assert_eq!(&*glass.effectiveAppearance().name(), expected);
+        assert_eq!(glass.cornerRadius(), 26.);
+        assert_eq!(
+            glass.isHidden(),
+            NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceTransparency()
+        );
+        if !glass.isHidden() {
+            let bounds = host.bounds();
+            let frame = glass.frame();
+            assert_eq!(frame.origin.x, bounds.origin.x);
+            assert_eq!(frame.size.width, bounds.size.width);
+            assert!((zackig_core::FIELD_HEIGHT..=bounds.size.height).contains(&frame.size.height));
+            if host.isFlipped() {
+                assert_eq!(frame.origin.y, bounds.origin.y);
+            } else {
+                assert_eq!(frame.origin.y + frame.size.height, bounds.origin.y + bounds.size.height);
+            }
+        }
     }
 
     pub fn raise(window: &gpui_kit::Window) {
@@ -834,15 +956,21 @@ pub mod native {
         w.orderFrontRegardless();
     }
 
+    pub fn is_main(window: &gpui_kit::Window) -> bool {
+        witness(window).isMainWindow()
+    }
+
     fn witness(window: &gpui_kit::Window) -> objc2::rc::Retained<NSWindow> {
+        render_view(window).window().unwrap()
+    }
+
+    fn render_view(window: &gpui_kit::Window) -> &NSView {
         let RawWindowHandle::AppKit(raw) = HasWindowHandle::window_handle(window).unwrap().as_raw()
         else {
             unreachable!()
         };
         // SAFETY: GPUI owns the view during this main-thread callback.
         unsafe { raw.ns_view.cast::<NSView>().as_ref() }
-            .window()
-            .unwrap()
     }
 
     pub fn click(window: &gpui_kit::Window) {
