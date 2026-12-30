@@ -1,0 +1,125 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: Validate release tag
+    if: ${{ !github.event.deleted }}
+    runs-on: ubuntu-24.04
+    outputs:
+      valid: ${{ steps.tag.outputs.valid }}
+      prerelease: ${{ steps.tag.outputs.prerelease }}
+    steps:
+      - name: Check semantic version
+        id: tag
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          number='(0|[1-9][0-9]*)'
+          prerelease_id='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+          build_id='[0-9A-Za-z-]+'
+          semver="^v${number}\.${number}\.${number}(-${prerelease_id}(\.${prerelease_id})*)?(\+${build_id}(\.${build_id})*)?$"
+
+          if [[ ! $TAG =~ $semver ]]; then
+            echo '::notice::Skipping release because the tag is not a v-prefixed semantic version.'
+            exit 0
+          fi
+
+          echo 'valid=true' >> "$GITHUB_OUTPUT"
+          if [[ ${TAG%%+*} == *-* ]]; then
+            echo 'prerelease=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'prerelease=false' >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: version
+    if: needs.version.outputs.valid == 'true'
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-26
+            target: aarch64-apple-darwin
+            asset: zackig-macos-aarch64.tar.gz
+          - runner: windows-2022
+            target: x86_64-pc-windows-msvc
+            asset: zackig-windows-x86_64.zip
+    env:
+      TARGET: ${{ matrix.target }}
+      ASSET: ${{ matrix.asset }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Ensure Metal shader compiler is available
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          xcrun --sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
+
+      - name: Build Zackig
+        shell: bash
+        run: cargo +stable build --release --locked -p zackig --bin zackig --target "$TARGET"
+
+      - name: Archive macOS executable
+        if: runner.os == 'macOS'
+        shell: bash
+        run: /usr/bin/tar --no-mac-metadata --no-xattrs -czf "$ASSET" -C "target/$TARGET/release" zackig
+
+      - name: Archive Windows executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -LiteralPath "target/$env:TARGET/release/zackig.exe" -DestinationPath $env:ASSET
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  publish:
+    name: Publish GitHub release
+    needs: [version, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: zackig-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Create release with binaries
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          PRERELEASE: ${{ needs.version.outputs.prerelease }}
+        run: |
+          gh release create "$TAG" --verify-tag --generate-notes --prerelease="$PRERELEASE" \
+            release-assets/zackig-macos-aarch64.tar.gz \
+            release-assets/zackig-windows-x86_64.zip

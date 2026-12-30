@@ -10,6 +10,12 @@ cargo run --release --locked -p zackig
 
 You can also run `target/release/zackig` or `target\release\zackig.exe` directly. Keep the executable in a stable location if enabling launch at login. Start one instance per session. Choose **Quit Zackig** from the menu bar or tray to exit. Escape only dismisses the window.
 
+## Releases
+
+Push a `v`-prefixed semantic version tag to build and publish a GitHub Release. For example, tag the release commit with `git tag -a v1.2.3 -m "Zackig v1.2.3"` and push it with `git push origin v1.2.3`. A tag such as `v1.2.3-rc.1` publishes a prerelease.
+
+Each release includes a standalone macOS executable for Apple Silicon in a `.tar.gz` archive and a Windows x64 executable in a `.zip` archive. The workflow ships these builds without distribution signing or notarization.
+
 ## Daily use
 
 Press Option + Space or Alt + Space. Type an app name, use the arrows to select and press Enter to launch or focus. Shift + Enter requests another instance when supported. Command/Control + Enter reveals an available target. Up in an empty field recalls completed queries. Escape keeps the draft selected on reopening for 30 seconds by default.
