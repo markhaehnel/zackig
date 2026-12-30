@@ -4,12 +4,16 @@ Zackig is a keyboard launcher and calculator for macOS and Windows. Open apps, d
 
 ## Get Zackig
 
-Download the archive for your platform from [GitHub Releases](https://github.com/markhaehnel/zackig/releases).
+Download the installer for your platform from [GitHub Releases](https://github.com/markhaehnel/zackig/releases).
 
-- **macOS (Apple Silicon)** — Extract the `.tar.gz` and run `./zackig` from the extracted folder in Terminal.
-- **Windows (x64)** — Extract the `.zip` and run `zackig.exe`.
+- **macOS (Apple Silicon)** — Open `zackig-macos-aarch64.dmg`, drag **Zackig** onto **Applications**, eject the disk image, then open Zackig from Applications.
+- **Windows (x64)** — Run `zackig-windows-x86_64-setup.exe`, then open **Zackig** from the Start menu. Setup installs for your account without administrator rights. You can uninstall it from Windows Settings under **Apps**.
 
-Zackig stays in the menu bar or system tray. Choose **Quit Zackig** there to stop it. Release builds ship without distribution signing or notarization.
+Zackig stays in the menu bar or system tray. To update, choose **Quit Zackig** there, then replace **Zackig.app** in Applications on macOS or run the newer setup on Windows. Your settings and learned rankings carry over.
+
+Release builds ship without distribution signing or notarization. macOS Gatekeeper or Windows SmartScreen may show a security prompt on first use.
+
+For portable use, extract `zackig-macos-aarch64.tar.gz` or `zackig-windows-x86_64.zip` and run the executable. Portable copies use the same per-user settings and data. If you enabled launch at login in a portable copy, turn it off there before moving to the installed copy.
 
 ## Use Zackig
 
